@@ -344,7 +344,7 @@ impl ChaosEngine {
             let mut real_sum = 0.0f32;
             let mut imag_sum = 0.0f32;
             let mut linear_sum = 0.0f32;
-            for ch in &self.chains {
+            for ch in self.chains.iter() {
                 let amp = ch.byte_wave[b];
                 let (s, c) = ch.phase_angle.sin_cos();
                 real_sum += amp * (c as f32);

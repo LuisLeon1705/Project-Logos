@@ -5,6 +5,10 @@ edition = "2024"
 authors = ["Project-Logos Architecture"]
 description = "Non-LLM Chaotic Language Acquisition Core (HDC + 10-Chain Chaotic Swarm + Intrinsic Plasticity)"
 
+[[bin]]
+name = "logos"
+path = "src/main.rs"
+
 [dependencies]
 rayon = "1.10"
 crossbeam = "0.8"
@@ -13,6 +17,7 @@ hf-hub = { version = "0.4", default-features = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
+ctrlc = "3"
 
 [features]
 default = []

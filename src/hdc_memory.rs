@@ -1,7 +1,12 @@
 //! # Module: `hdc_memory`
 //! Hyperdimensional Computing (HDC) Associative Space ($D = 8192$) implementing the **No-Drop Law**,
-//! Multi-Scale Lexical Horizons (1B, 2B, 4B, 7B, 12B, and 24B Macro-Structural),
+//! Multi-Scale Lexical Horizons (1B, 2B, 4B, 7B, 12B, 24B, 48B), a per-word conversational
+//! bridge (each prompt word, weighted by learned rarity, conditions the next answer byte),
 //! Structural Code Syntax Tension, and Atomic Binary Checkpointing (`logos_brain.bin`).
+//!
+//! Sample protocol on the byte stream:
+//! - Conversational samples: `P: <prompt> R: <answer>` followed by [`END_OF_SAMPLE`].
+//! - Plain text samples (stories, code): `<text>` followed by [`END_OF_SAMPLE`].
 
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
@@ -31,28 +36,40 @@ pub const OCTAGRAM_BUCKETS: usize = 32768;
 /// Bucket count for 12-byte (long-range expression / clause) context sketch.
 pub const DODECA_BUCKETS: usize = 65536;
 
-/// Bucket count for 24-byte + structural phase Macro-Program sketch.
-pub const MACRO_BUCKETS: usize = 65536;
-
 /// Bucket count for 192-bit (24-byte) sliding conversational context sketch.
 pub const VIGESIMAL_BUCKETS: usize = 65536;
 
 /// Bucket count for 384-bit (48-byte) sliding conversational context sketch.
 pub const QUADRAGESIMA_BUCKETS: usize = 65536;
 
-/// Bucket count for 64-bit Topic-Conditioned Conversational Bridge sketch ($131072 \times 256$).
-pub const SEMANTIC_BRIDGE_BUCKETS: usize = 131072;
+/// Rows per Count-Min bank of the per-word conversational bridge (two banks).
+pub const BRIDGE_BANK_ROWS: usize = 65536;
+
+/// Total rows of the per-word conversational bridge sketch ($2 \times 65536 \times 256$).
+pub const SEMANTIC_BRIDGE_BUCKETS: usize = 2 * BRIDGE_BANK_ROWS;
+
+/// Buckets of the learned word document-frequency table (used for rarity / IDF weights).
+pub const WORD_DF_BUCKETS: usize = 65536;
+
+/// Maximum number of distinct content words kept from a prompt.
+pub const MAX_PROMPT_WORDS: usize = 16;
+
+/// Number of trailing answer bytes that, together with each prompt word, key the bridge.
+pub const BRIDGE_CONTEXT_BYTES: usize = 3;
+
+/// Byte that terminates every training sample (ASCII ETX, "end of text").
+pub const END_OF_SAMPLE: u8 = 0x03;
 
 /// Rolling history window length (12 bytes / 96 bits).
 pub const HISTORY_LEN: usize = 12;
 
-/// Extended rolling macro-history window length (24 bytes / 192 bits).
-pub const MACRO_HISTORY_LEN: usize = 24;
-
 /// Extended rolling conversational history window length (48 bytes / 384 bits).
 pub const CONV_HISTORY_LEN: usize = 48;
 
-const CHECKPOINT_MAGIC: &[u8; 8] = b"LOGOS_V2";
+const CHECKPOINT_MAGIC: &[u8; 8] = b"LOGOS_V3";
+
+/// Initial value of the raw-prompt fallback hash (FNV-1a offset basis).
+const RAW_PROMPT_SEED: u64 = 0xCBF2_9CE4_8422_2325;
 
 /// Cache-line aligned Hypervector in $\mathbb{R}^{8192}$.
 #[repr(align(64))]
@@ -148,6 +165,7 @@ impl HyperVector {
 }
 
 /// Persistent Hyperdimensional Memory & Conceptual Graph $G$ obeying the **No-Drop Law**.
+#[derive(Clone)]
 pub struct HdcMemory {
     /// Computation device (`Device::Cpu` or `Device::Cuda`).
     pub device: Device,
@@ -176,42 +194,38 @@ pub struct HdcMemory {
     pub octagram_sketch: Vec<f32>,
     /// 12-byte context transition sketch ($65536 \times 256$).
     pub dodeca_sketch: Vec<f32>,
-    /// 24-byte + structural cursor Macro-Program sketch ($65536 \times 256$)
-    /// enabling complete multi-function Rust program synthesis (such as Snake).
-    pub macro_sketch: Vec<f32>,
     /// 192-bit (24-byte) sliding conversational context sketch ($65536 \times 256$).
     pub vigesimal_sketch: Vec<f32>,
     /// 384-bit (48-byte) sliding conversational context sketch ($65536 \times 256$).
     pub quadragesima_sketch: Vec<f32>,
-    /// 64-bit Topic-Conditioned Conversational Bridge sketch ($131072 \times 256$).
+    /// Per-word conversational bridge ($2 \times 65536 \times 256$, Count-Min):
+    /// row = hash(prompt word, last [`BRIDGE_CONTEXT_BYTES`] answer bytes), column = next byte.
     pub semantic_bridge_sketch: Vec<f32>,
+    /// Learned document frequency of each prompt word (Count-Min-like hashed table).
+    pub word_df: Vec<f32>,
+    /// Number of conversational samples (`P: ... R:`) whose words were counted in `word_df`.
+    pub conversational_samples_seen: f64,
+    /// When false (chat / evaluation) reading a prompt does not update `word_df`.
+    pub learning_enabled: bool,
     /// Rolling 12-byte history buffer (`history[11]` is most recent `prev1`).
     pub history: [u8; HISTORY_LEN],
-    /// Rolling 24-byte macro history buffer (`macro_history[23]` is most recent `prev1`).
-    pub macro_history: [u8; MACRO_HISTORY_LEN],
     /// Rolling 48-byte (384-bit) conversational history buffer.
     pub conv_history: [u8; CONV_HISTORY_LEN],
     /// Pre-read snapshot of `conv_history` for causal plasticity updates.
     pub prev_conv_history: [u8; CONV_HISTORY_LEN],
     /// True while reading the prompt `P: ...` segment before ` R: `.
     pub in_prompt_segment: bool,
-    pub prev_in_prompt: bool,
-    /// True while inside a markdown code fence (```` ``` ````).
-    pub in_code_fence: bool,
-    /// Incremental accent-normalized lowercase word buffer for 64-bit topic hashing.
+    /// True while reading the answer `R: ...` segment, until [`END_OF_SAMPLE`].
+    pub in_response_segment: bool,
+    /// Pre-read snapshot of `in_response_segment` for causal plasticity updates.
+    pub prev_in_response: bool,
+    /// Incremental accent-normalized lowercase word buffer for word hashing.
     pub word_buf: [u8; 24],
     pub word_len: usize,
-    /// 64-bit order-independent XOR-SplitMix64 signature of salient content words in `P: ...`.
-    pub topic_signature: u64,
-    /// 64-bit SplitMix64 hash of the primary content word in `P: ...`.
-    pub primary_topic_word: u64,
-    /// Byte offset within the active `R: ...` response segment.
-    pub answer_cursor: u32,
-    pub prev_answer_cursor: u32,
-    /// Active concept tunnel ID ($0..8$) for multi-skill program/response synthesis.
-    pub active_concept: usize,
-    /// Structural byte cursor within an active program synthesis block.
-    pub program_cursor: u32,
+    /// Distinct content-word hashes of the current prompt (empty-prompt fallback: raw hash).
+    pub prompt_words: Vec<u64>,
+    /// FNV-1a hash of every normalized alphanumeric byte of the current prompt.
+    pub prompt_raw_hash: u64,
     /// Structural code balance counters (`{}` braces, `()` parens, `[]` brackets).
     pub brace_depth: i32,
     pub paren_depth: i32,
@@ -274,25 +288,22 @@ impl HdcMemory {
             pentagram_sketch: vec![0.0f32; PENTAGRAM_BUCKETS * BYTE_VOCAB],
             octagram_sketch: vec![0.0f32; OCTAGRAM_BUCKETS * BYTE_VOCAB],
             dodeca_sketch: vec![0.0f32; DODECA_BUCKETS * BYTE_VOCAB],
-            macro_sketch: vec![0.0f32; MACRO_BUCKETS * BYTE_VOCAB],
             vigesimal_sketch: vec![0.0f32; VIGESIMAL_BUCKETS * BYTE_VOCAB],
             quadragesima_sketch: vec![0.0f32; QUADRAGESIMA_BUCKETS * BYTE_VOCAB],
             semantic_bridge_sketch: vec![0.0f32; SEMANTIC_BRIDGE_BUCKETS * BYTE_VOCAB],
+            word_df: vec![0.0f32; WORD_DF_BUCKETS],
+            conversational_samples_seen: 0.0,
+            learning_enabled: true,
             history: [b' '; HISTORY_LEN],
-            macro_history: [b' '; MACRO_HISTORY_LEN],
             conv_history: [b' '; CONV_HISTORY_LEN],
             prev_conv_history: [b' '; CONV_HISTORY_LEN],
             in_prompt_segment: false,
-            prev_in_prompt: false,
-            in_code_fence: false,
+            in_response_segment: false,
+            prev_in_response: false,
             word_buf: [0u8; 24],
             word_len: 0,
-            topic_signature: 0,
-            primary_topic_word: 0,
-            answer_cursor: 0,
-            prev_answer_cursor: 0,
-            active_concept: 0,
-            program_cursor: 0,
+            prompt_words: Vec::with_capacity(MAX_PROMPT_WORDS),
+            prompt_raw_hash: RAW_PROMPT_SEED,
             brace_depth: 0,
             paren_depth: 0,
             bracket_depth: 0,
@@ -362,69 +373,144 @@ impl HdcMemory {
         (hash as usize) & (QUADRAGESIMA_BUCKETS - 1)
     }
 
-    /// Primary 64-bit Count-Min hash (`0..65535`) for `(topic_signature, answer_cursor)`.
+    /// SplitMix64 finalizer used by every 64-bit hash in the bridge.
     #[inline]
-    pub fn topic_cursor_bucket_1(topic_sig: u64, ans_cursor: u32) -> usize {
-        let mut z = topic_sig ^ ((ans_cursor as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    fn mix64(mut z: u64) -> u64 {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ((z ^ (z >> 31)) as usize) & 65535
+        z ^ (z >> 31)
     }
 
-    /// Secondary orthogonal 64-bit Count-Min hash (`65536..131071`) for `(topic_signature, answer_cursor)`.
+    /// Hash of the last [`BRIDGE_CONTEXT_BYTES`] bytes of `history`.
     #[inline]
-    pub fn topic_cursor_bucket_2(topic_sig: u64, ans_cursor: u32) -> usize {
-        let mut z = topic_sig.rotate_left(23)
-            ^ ((ans_cursor as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93))
-            ^ 0xA5A3_5625_E79F_B12D;
-        z = (z ^ (z >> 29)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z = (z ^ (z >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        65536 | (((z ^ (z >> 32)) as usize) & 65535)
+    pub fn bridge_context_hash(history: &[u8; HISTORY_LEN]) -> u64 {
+        let mut h = 0x9E37_79B9_7F4A_7C15_u64;
+        for &b in &history[HISTORY_LEN - BRIDGE_CONTEXT_BYTES..] {
+            h = Self::mix64(h ^ (b as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
+        }
+        h
     }
 
-    /// Flushes the current word in `self.word_buf[..self.word_len]` into the 64-bit
-    /// `topic_signature` and `primary_topic_word` if it is a salient content word ($\ge 2$ chars).
+    /// Two orthogonal Count-Min rows (bank 1 and bank 2) for `(word, answer context)`.
+    #[inline]
+    pub fn bridge_rows(word: u64, ctx_hash: u64) -> (usize, usize) {
+        let z1 = Self::mix64(word ^ ctx_hash.rotate_left(17));
+        let z2 = Self::mix64(word.rotate_left(29) ^ ctx_hash ^ 0xA5A3_5625_E79F_B12D);
+        (
+            (z1 as usize) & (BRIDGE_BANK_ROWS - 1),
+            BRIDGE_BANK_ROWS | ((z2 as usize) & (BRIDGE_BANK_ROWS - 1)),
+        )
+    }
+
+    /// Bucket of a word in the document-frequency table.
+    #[inline]
+    pub fn word_df_bucket(word: u64) -> usize {
+        (Self::mix64(word ^ 0x5851_F42D_4C95_7F2D) as usize) & (WORD_DF_BUCKETS - 1)
+    }
+
+    /// Rarity weights of the current prompt words, normalized to sum 1.
+    /// Words never seen during training get weight 0 (they carry no learned association).
+    pub fn prompt_word_weights(&self) -> Vec<(u64, f64)> {
+        let n = self.conversational_samples_seen;
+        let mut weighted: Vec<(u64, f64)> = Vec::with_capacity(self.prompt_words.len());
+        for &w in &self.prompt_words {
+            let df = self.word_df[Self::word_df_bucket(w)] as f64;
+            if df < 1.0 {
+                continue;
+            }
+            let idf = ((n + 1.0) / (df + 0.5)).ln().max(0.05);
+            weighted.push((w, idf));
+        }
+        let total: f64 = weighted.iter().map(|(_, x)| x).sum();
+        if total > 0.0 {
+            for item in weighted.iter_mut() {
+                item.1 /= total;
+            }
+        }
+        weighted
+    }
+
+    /// Flushes the current word in `self.word_buf[..self.word_len]` into `prompt_words`
+    /// if it is a content word ($\ge 2$ chars, not a function word).
     #[inline]
     pub fn flush_topic_word(&mut self) {
         if self.word_len >= 2 {
             let w = &self.word_buf[..self.word_len];
-            if !is_conversational_stopword(w) {
+            if !is_function_word(w) {
                 let mut h = 0xCBF2_9CE4_8422_2325_u64;
                 for &c in w {
                     h ^= c as u64;
                     h = h.wrapping_mul(0x1000_0000_01B3);
                 }
-                h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                self.topic_signature ^= h;
-                self.primary_topic_word = h;
+                let h = Self::mix64(h);
+                if self.prompt_words.len() < MAX_PROMPT_WORDS && !self.prompt_words.contains(&h) {
+                    self.prompt_words.push(h);
+                }
             }
         }
         self.word_len = 0;
     }
 
-    /// Updates the 384-bit `conv_history` and online 64-bit topic state with incoming byte `x`.
+    /// Pushes one normalized prompt character into the word buffer and the raw prompt hash.
+    #[inline]
+    fn push_prompt_char(&mut self, ch: u8) {
+        if self.word_len < self.word_buf.len() {
+            self.word_buf[self.word_len] = ch;
+            self.word_len += 1;
+        }
+        self.prompt_raw_hash = (self.prompt_raw_hash ^ ch as u64).wrapping_mul(0x1000_0000_01B3);
+    }
+
+    /// Called when ` R: ` closes the prompt: applies the empty-prompt fallback and,
+    /// while learning, counts each prompt word once in the document-frequency table.
+    fn close_prompt_segment(&mut self) {
+        // The trailing 'R' of " R: " was buffered as a 1-char word and is discarded.
+        self.word_len = 0;
+        if self.prompt_words.is_empty() && self.prompt_raw_hash != RAW_PROMPT_SEED {
+            // Prompt made only of function words (e.g. "que"): key it by its raw bytes
+            // instead of a shared constant, so it cannot collide with other such prompts.
+            self.prompt_words.push(Self::mix64(self.prompt_raw_hash));
+        }
+        if self.learning_enabled && !self.prompt_words.is_empty() {
+            for &w in &self.prompt_words {
+                let idx = Self::word_df_bucket(w);
+                self.word_df[idx] += 1.0;
+            }
+            self.conversational_samples_seen += 1.0;
+        }
+    }
+
+    /// Updates the 384-bit `conv_history` and the prompt/answer segment state with byte `x`.
     #[inline]
     pub fn update_conversational_topic_state(&mut self, prev_raw: u8, x: u8) {
         self.conv_history.copy_within(1..CONV_HISTORY_LEN, 0);
         self.conv_history[CONV_HISTORY_LEN - 1] = x;
 
-        // Detect start of a `P: ` conversational prompt segment
-        if &self.conv_history[CONV_HISTORY_LEN - 3..CONV_HISTORY_LEN] == b"P: " {
-            self.in_prompt_segment = true;
-            self.in_code_fence = false;
+        if x == END_OF_SAMPLE {
+            self.in_prompt_segment = false;
+            self.in_response_segment = false;
             self.word_len = 0;
-            self.topic_signature = 0x9E37_79B9_7F4A_7C15_u64;
-            self.primary_topic_word = 0xCBF2_9CE4_8422_2325_u64;
-            self.answer_cursor = 0;
             return;
         }
 
-        // Detect transition from `P: ...` into ` R: ` response segment
-        if &self.conv_history[CONV_HISTORY_LEN - 4..CONV_HISTORY_LEN] == b" R: " {
-            self.word_len = 0; // Discard the 'R' marker
+        // Start of a `P: ` conversational prompt segment
+        if &self.conv_history[CONV_HISTORY_LEN - 3..CONV_HISTORY_LEN] == b"P: "
+            && !self.in_response_segment
+        {
+            self.in_prompt_segment = true;
+            self.word_len = 0;
+            self.prompt_words.clear();
+            self.prompt_raw_hash = RAW_PROMPT_SEED;
+            return;
+        }
+
+        // Transition from `P: ...` into the ` R: ` answer segment
+        if self.in_prompt_segment
+            && &self.conv_history[CONV_HISTORY_LEN - 4..CONV_HISTORY_LEN] == b" R: "
+        {
             self.in_prompt_segment = false;
-            self.in_code_fence = false;
-            self.answer_cursor = 0;
+            self.in_response_segment = true;
+            self.close_prompt_segment();
             return;
         }
 
@@ -441,10 +527,7 @@ impl HdcMemory {
                     _ => None,
                 };
                 if let Some(ch) = folded {
-                    if self.word_len < self.word_buf.len() {
-                        self.word_buf[self.word_len] = ch;
-                        self.word_len += 1;
-                    }
+                    self.push_prompt_char(ch);
                     return;
                 }
             }
@@ -452,45 +535,36 @@ impl HdcMemory {
                 return;
             }
             if x.is_ascii_alphanumeric() {
-                if self.word_len < self.word_buf.len() {
-                    self.word_buf[self.word_len] = x.to_ascii_lowercase();
-                    self.word_len += 1;
-                }
+                self.push_prompt_char(x.to_ascii_lowercase());
             } else {
                 self.flush_topic_word();
             }
-        } else {
-            // Inside the `R: ...` response segment
-            if &self.conv_history[CONV_HISTORY_LEN - 3..CONV_HISTORY_LEN] == b"```" {
-                self.in_code_fence = !self.in_code_fence;
-            }
-            self.answer_cursor = self.answer_cursor.wrapping_add(1);
         }
     }
 
-    /// Advances the conversational state during autonomous generation (`Write` phase).
+    /// Advances the conversational history during autonomous generation (`Write` phase).
     #[inline]
     pub fn advance_generation_cursor(&mut self, emitted: u8) {
         self.conv_history.copy_within(1..CONV_HISTORY_LEN, 0);
         self.conv_history[CONV_HISTORY_LEN - 1] = emitted;
-        if &self.conv_history[CONV_HISTORY_LEN - 3..CONV_HISTORY_LEN] == b"```" {
-            self.in_code_fence = !self.in_code_fence;
-        }
-        self.answer_cursor = self.answer_cursor.wrapping_add(1);
     }
 
-    /// Computes a self-healing structural phase index for full-program synthesis.
-    #[inline]
-    pub fn macro_bucket(_mh: &[u8; MACRO_HISTORY_LEN], cursor: u32) -> usize {
-        (cursor as usize) & (MACRO_BUCKETS - 1)
-    }
-
-    /// Computes a concept-partitioned structural phase bucket so 8 distinct skills/programs
-    /// ($8 \times 8192 = 65536$) coexist in `macro_sketch` without cross-talk.
-    /// Note: `concept_id = 0` (Snake) maps to `0..8191`, preserving the existing Snake checkpoint!
-    #[inline]
-    pub fn macro_bucket_for_concept(concept_id: usize, cursor: u32) -> usize {
-        (((concept_id & 7) << 13) | ((cursor as usize) & 8191)) & (MACRO_BUCKETS - 1)
+    /// Resets the rolling histories and segment state before reading a new, independent input.
+    pub fn reset_stream_state(&mut self) {
+        self.history = [b' '; HISTORY_LEN];
+        self.conv_history = [b' '; CONV_HISTORY_LEN];
+        self.prev_conv_history = [b' '; CONV_HISTORY_LEN];
+        self.in_prompt_segment = false;
+        self.in_response_segment = false;
+        self.prev_in_response = false;
+        self.word_len = 0;
+        self.prompt_words.clear();
+        self.prompt_raw_hash = RAW_PROMPT_SEED;
+        self.brace_depth = 0;
+        self.paren_depth = 0;
+        self.bracket_depth = 0;
+        self.prev_byte = b' ';
+        self.prev2_byte = b' ';
     }
 
     /// Encodes a natural language prompt into a $D = 8192$ semantic intent hypervector
@@ -632,31 +706,21 @@ impl HdcMemory {
         }
         self.absorbed_ghost_states = self.absorbed_ghost_states.wrapping_add(1);
 
-        // Snapshot pre-read 384-bit conversational context & topic cursor for causal plasticity
+        // Snapshot pre-read 384-bit conversational context & segment state for causal plasticity
         let raw_prev1 = self.prev_byte;
         self.prev_conv_history = self.conv_history;
-        self.prev_in_prompt = self.in_prompt_segment;
-        self.prev_answer_cursor = self.answer_cursor;
+        self.prev_in_response = self.in_response_segment;
         self.update_conversational_topic_state(raw_prev1, x);
 
-        // Advance rolling 12-byte and 24-byte histories
+        // Advance rolling 12-byte history
         self.history.copy_within(1..HISTORY_LEN, 0);
         self.history[HISTORY_LEN - 1] = x;
 
-        self.macro_history.copy_within(1..MACRO_HISTORY_LEN, 0);
-        self.macro_history[MACRO_HISTORY_LEN - 1] = x;
-
-        // Detect start of a program header (`// Project-Logos`) to synchronize `program_cursor`
-        // and canonicalize the boundary history so training and synthesis align 1-to-1.
-        if &self.macro_history[MACRO_HISTORY_LEN - 16..MACRO_HISTORY_LEN] == b"// Project-Logos" {
-            self.program_cursor = 16;
+        // Code delimiters never carry over between independent samples
+        if x == END_OF_SAMPLE {
             self.brace_depth = 0;
             self.paren_depth = 0;
             self.bracket_depth = 0;
-            self.macro_history = *b"        // Project-Logos";
-            self.history.copy_from_slice(&self.macro_history[MACRO_HISTORY_LEN - HISTORY_LEN..]);
-        } else {
-            self.program_cursor = self.program_cursor.wrapping_add(1);
         }
 
         self.prev2_byte = self.history[HISTORY_LEN - 2];
@@ -685,74 +749,9 @@ impl HdcMemory {
         hyp_ctx
     }
 
-    /// Projects an HDC state vector ($D = 8192$), 12-byte history, and 24-byte macro history
-    /// into 256 byte-channel resonances.
-    pub fn project_state_full(
-        &self,
-        state: &HyperVector,
-        history: &[u8; HISTORY_LEN],
-        _macro_history: &[u8; MACRO_HISTORY_LEN],
-        cursor: u32,
-    ) -> [f32; BYTE_VOCAB] {
-        let mut potentials = [0.0f32; BYTE_VOCAB];
-        let prev2 = history[HISTORY_LEN - 2];
-        let prev1 = history[HISTORY_LEN - 1];
-
-        let bigram_offset = (prev1 as usize) * BYTE_VOCAB;
-        let trigram_offset = Self::trigram_bucket(prev2, prev1) * BYTE_VOCAB;
-        let pentagram_offset = Self::pentagram_bucket(history) * BYTE_VOCAB;
-        let octagram_offset = Self::octagram_bucket(history) * BYTE_VOCAB;
-        let dodeca_offset = Self::dodeca_bucket(history) * BYTE_VOCAB;
-        let macro_offset = Self::macro_bucket_for_concept(self.active_concept, cursor) * BYTE_VOCAB;
-
-        let brace_d = self.brace_depth;
-        let paren_d = self.paren_depth;
-        let bracket_d = self.bracket_depth;
-
-        for b in 0..BYTE_VOCAB {
-            let bigram_score = self.byte_transition_field[bigram_offset + b];
-            let trigram_score = self.trigram_sketch[trigram_offset + b];
-            let pentagram_score = self.pentagram_sketch[pentagram_offset + b];
-            let octagram_score = self.octagram_sketch[octagram_offset + b];
-            let dodeca_score = self.dodeca_sketch[dodeca_offset + b];
-            let macro_score = self.macro_sketch[macro_offset + b];
-
-            let row = &self.write_projection[b * HDC_DIM..(b + 1) * HDC_DIM];
-            let mut dot = 0.0f32;
-            let mut d = b & 7;
-            while d < HDC_DIM {
-                dot += row[d] * state.data[d];
-                d += 8;
-            }
-            let hdc_score = dot / 32.0;
-
-            let syntax_bias = match b as u8 {
-                b'}' if brace_d <= 0 => -1.5,
-                b')' if paren_d <= 0 => -1.5,
-                b']' if bracket_d <= 0 => -1.5,
-                b'}' if brace_d > 0 && prev1 == b';' => 0.35,
-                b')' if paren_d > 0 => 0.20,
-                _ => 0.0,
-            };
-
-            let habituation_penalty = (self.empirical_byte_dist[b] * 3.6).min(0.90);
-            potentials[b] = 0.14 * hdc_score
-                + 0.08 * bigram_score
-                + 0.20 * trigram_score
-                + 0.40 * pentagram_score
-                + 0.60 * octagram_score
-                + 0.85 * dodeca_score
-                + 7.50 * macro_score
-                + syntax_bias
-                - habituation_penalty;
-        }
-
-        potentials
-    }
-
     /// Projects an HDC state vector ($D = 8192$), persistent prompt hypervector anchor, and rolling
     /// 384-bit (`48B`) + 192-bit (`24B`) + 96-bit (`12B`) histories into 256 byte-channel resonances
-    /// using **64-bit IEEE-754 (`f64`) accumulation** and 64-bit Topic-Bridge associative memory.
+    /// using **64-bit IEEE-754 (`f64`) accumulation** and the per-word conversational bridge.
     pub fn project_state_open_ended(
         &self,
         state: &HyperVector,
@@ -772,16 +771,19 @@ impl HdcMemory {
         let vigesimal_offset = Self::vigesimal_bucket(&self.conv_history) * BYTE_VOCAB;
         let quadragesima_offset = Self::quadragesima_bucket(&self.conv_history) * BYTE_VOCAB;
 
-        let use_topic_bridge = !self.in_prompt_segment && self.topic_signature != 0;
-        let topic_cursor_offset_1 = if use_topic_bridge {
-            Self::topic_cursor_bucket_1(self.topic_signature, self.answer_cursor) * BYTE_VOCAB
+        // Per-word bridge: every prompt word votes for the next answer byte given the last
+        // BRIDGE_CONTEXT_BYTES answer bytes, weighted by how rare the word is.
+        let bridge_rows: Vec<(usize, usize, f64)> = if self.in_response_segment {
+            let ctx = Self::bridge_context_hash(history);
+            self.prompt_word_weights()
+                .into_iter()
+                .map(|(w, weight)| {
+                    let (r1, r2) = Self::bridge_rows(w, ctx);
+                    (r1 * BYTE_VOCAB, r2 * BYTE_VOCAB, weight)
+                })
+                .collect()
         } else {
-            0
-        };
-        let topic_cursor_offset_2 = if use_topic_bridge {
-            Self::topic_cursor_bucket_2(self.topic_signature, self.answer_cursor) * BYTE_VOCAB
-        } else {
-            0
+            Vec::new()
         };
 
         let brace_d = self.brace_depth;
@@ -824,15 +826,15 @@ impl HdcMemory {
                 0.0
             };
 
-            // 64-Bit Count-Min Associative Bridge: takes the consensus minimum across
-            // two orthogonal 64-bit SplitMix64 hashes to eliminate hash-bucket collisions.
-            let topic_cursor_score = if use_topic_bridge {
-                let s1 = self.semantic_bridge_sketch[topic_cursor_offset_1 + b] as f64;
-                let s2 = self.semantic_bridge_sketch[topic_cursor_offset_2 + b] as f64;
-                s1.min(s2)
-            } else {
-                0.0
-            };
+            // Count-Min: the minimum across the two banks limits hash-collision inflation.
+            let bridge_score: f64 = bridge_rows
+                .iter()
+                .map(|&(o1, o2, weight)| {
+                    let s1 = self.semantic_bridge_sketch[o1 + b] as f64;
+                    let s2 = self.semantic_bridge_sketch[o2 + b] as f64;
+                    weight * s1.min(s2)
+                })
+                .sum();
 
             let row = &self.write_projection[b * HDC_DIM..(b + 1) * HDC_DIM];
             let mut dot_state = 0.0f64;
@@ -864,7 +866,7 @@ impl HdcMemory {
                 + 1.15 * gated_dodeca
                 + 1.45 * gated_vigesimal
                 + 1.75 * gated_quadragesima
-                + 10.0 * topic_cursor_score
+                + 1.60 * bridge_score
                 + syntax_bias
                 - habituation_penalty;
 
@@ -911,13 +913,12 @@ impl HdcMemory {
         Ok(energy.sqrt())
     }
 
-    /// Applies local plastic weight updates (Zero Backprop) across HDC projection and all 6
-    /// lexical horizons (1B, 2B, 4B, 7B, 12B, and 24B Macro-Program context).
+    /// Applies local plastic weight updates (Zero Backprop) across the HDC projection, the
+    /// lexical horizons (1B, 2B, 4B, 7B, 12B, 24B, 48B) and the per-word conversational bridge.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_local_plasticity_full(
         &mut self,
         pre_history: &[u8; HISTORY_LEN],
-        _pre_macro_history: &[u8; MACRO_HISTORY_LEN],
-        pre_cursor: u32,
         target_byte: u8,
         emitted_byte: u8,
         state: &HyperVector,
@@ -991,37 +992,23 @@ impl HdcMemory {
         self.quadragesima_sketch[quad_idx] =
             (self.quadragesima_sketch[quad_idx] * 0.9995 + lr * 6.8).clamp(-4.0, 18.0);
 
-        // 7. Update 64-bit Count-Min Conversational Topic Bridge (`semantic_bridge_sketch`) when inside `R: ...`
-        if !self.prev_in_prompt && self.topic_signature != 0 {
-            let tc_b1 = Self::topic_cursor_bucket_1(self.topic_signature, self.prev_answer_cursor);
-            let tc_row_1 = tc_b1 * BYTE_VOCAB;
-            for b in 0..BYTE_VOCAB {
-                self.semantic_bridge_sketch[tc_row_1 + b] *= 0.88;
+        // 7. Per-word conversational bridge, only while reading an answer (`R: ...`).
+        //    Each prompt word learns which byte follows the current answer context.
+        let mut bridge_rows: Vec<(usize, usize)> = Vec::new();
+        if self.prev_in_response && !self.prompt_words.is_empty() {
+            let ctx = Self::bridge_context_hash(pre_history);
+            for &w in &self.prompt_words {
+                let (r1, r2) = Self::bridge_rows(w, ctx);
+                bridge_rows.push((r1 * BYTE_VOCAB, r2 * BYTE_VOCAB));
             }
-            let tc_idx_1 = tc_row_1 + (target_byte as usize);
-            self.semantic_bridge_sketch[tc_idx_1] =
-                (self.semantic_bridge_sketch[tc_idx_1] + lr * 75.0).clamp(-4.0, 28.0);
-
-            let tc_b2 = Self::topic_cursor_bucket_2(self.topic_signature, self.prev_answer_cursor);
-            let tc_row_2 = tc_b2 * BYTE_VOCAB;
-            for b in 0..BYTE_VOCAB {
-                self.semantic_bridge_sketch[tc_row_2 + b] *= 0.88;
+            for &(o1, o2) in &bridge_rows {
+                for o in [o1, o2] {
+                    let idx = o + target_byte as usize;
+                    self.semantic_bridge_sketch[idx] =
+                        (self.semantic_bridge_sketch[idx] * 0.9993 + lr * 5.5).clamp(-4.0, 20.0);
+                }
             }
-            let tc_idx_2 = tc_row_2 + (target_byte as usize);
-            self.semantic_bridge_sketch[tc_idx_2] =
-                (self.semantic_bridge_sketch[tc_idx_2] + lr * 75.0).clamp(-4.0, 28.0);
         }
-
-        // 8. Update structural phase macro sketch with lateral homeostatic competition
-        // so stale/competing byte channels in the active structural phase decay cleanly.
-        let macro_b = Self::macro_bucket_for_concept(self.active_concept, pre_cursor);
-        let macro_row_start = macro_b * BYTE_VOCAB;
-        for b in 0..BYTE_VOCAB {
-            self.macro_sketch[macro_row_start + b] *= 0.85;
-        }
-        let macro_idx = macro_row_start + (target_byte as usize);
-        self.macro_sketch[macro_idx] =
-            (self.macro_sketch[macro_idx] + lr * 95.0).clamp(-8.0, 32.0);
 
         if emitted_byte != target_byte {
             let bad_bigram = (prev1 as usize) * BYTE_VOCAB + (emitted_byte as usize);
@@ -1044,9 +1031,13 @@ impl HdcMemory {
             self.dodeca_sketch[bad_dodeca] =
                 (self.dodeca_sketch[bad_dodeca] - anti_lr * 3.2).clamp(-4.0, 14.0);
 
-            let bad_macro = macro_b * BYTE_VOCAB + (emitted_byte as usize);
-            self.macro_sketch[bad_macro] =
-                (self.macro_sketch[bad_macro] - anti_lr * 4.5).clamp(-6.0, 22.0);
+            for &(o1, o2) in &bridge_rows {
+                for o in [o1, o2] {
+                    let idx = o + emitted_byte as usize;
+                    self.semantic_bridge_sketch[idx] =
+                        (self.semantic_bridge_sketch[idx] - anti_lr * 2.0).clamp(-4.0, 20.0);
+                }
+            }
         }
     }
 
@@ -1079,15 +1070,12 @@ impl HdcMemory {
             write_f32_slice(&mut w, &self.pentagram_sketch)?;
             write_f32_slice(&mut w, &self.octagram_sketch)?;
             write_f32_slice(&mut w, &self.dodeca_sketch)?;
-            // Extended V2+ Macro-Program payload
-            w.write_all(&self.macro_history)?;
-            w.write_all(&self.program_cursor.to_le_bytes())?;
-            write_f32_slice(&mut w, &self.macro_sketch)?;
-            // Extended 384-Bit Conversational & 64-Bit Topic-Bridge payload
             w.write_all(&self.conv_history)?;
             write_f32_slice(&mut w, &self.vigesimal_sketch)?;
             write_f32_slice(&mut w, &self.quadragesima_sketch)?;
             write_f32_slice(&mut w, &self.semantic_bridge_sketch)?;
+            write_f32_slice(&mut w, &self.word_df)?;
+            w.write_all(&self.conversational_samples_seen.to_le_bytes())?;
             w.flush()?;
         }
         fs::rename(&tmp_path, path)
@@ -1095,8 +1083,25 @@ impl HdcMemory {
         Ok(())
     }
 
-    /// Loads a previously saved `HdcMemory` brain checkpoint from disk, seamlessly upgrading
-    /// existing `LOGOS_V2` checkpoints while preserving all learned weights and ghost states.
+    /// Reads only the header of a checkpoint: `(bytes trained, absorbed ghost states)`.
+    pub fn read_checkpoint_header(path: &Path) -> Result<(u64, u64)> {
+        let mut r = BufReader::new(
+            File::open(path).with_context(|| format!("No se pudo abrir {:?}", path))?,
+        );
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != CHECKPOINT_MAGIC {
+            anyhow::bail!("{:?} no es un cerebro LOGOS_V3", path);
+        }
+        let mut buf = [0u8; 8];
+        r.read_exact(&mut buf)?;
+        let steps = u64::from_le_bytes(buf);
+        r.read_exact(&mut buf)?;
+        Ok((steps, u64::from_le_bytes(buf)))
+    }
+
+    /// Loads a `LOGOS_V3` brain checkpoint. Older formats (`LOGOS_V2`) are rejected because they
+    /// contain the removed position-indexed tables; retrain with `logos entrenar --desde-cero`.
     pub fn load_checkpoint(&mut self, path: &Path) -> Result<()> {
         let file = File::open(path)
             .with_context(|| format!("Failed to open checkpoint file {:?}", path))?;
@@ -1104,8 +1109,14 @@ impl HdcMemory {
 
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
+        if &magic == b"LOGOS_V2" {
+            anyhow::bail!(
+                "{:?} usa el formato antiguo LOGOS_V2 (tablas por posición ya eliminadas);                  entrena de nuevo con `logos entrenar --desde-cero`",
+                path
+            );
+        }
         if &magic != CHECKPOINT_MAGIC {
-            anyhow::bail!("Invalid checkpoint magic header in {:?}", path);
+            anyhow::bail!("Cabecera de checkpoint inválida en {:?}", path);
         }
 
         let mut u64_buf = [0u8; 8];
@@ -1134,54 +1145,44 @@ impl HdcMemory {
         read_f32_slice(&mut r, &mut self.octagram_sketch)?;
         read_f32_slice(&mut r, &mut self.dodeca_sketch)?;
 
-        // Optional trailing Macro-Program extension (backwards-compatible with 525k checkpoint)
-        if r.read_exact(&mut self.macro_history).is_ok() {
-            let mut u32_buf = [0u8; 4];
-            if r.read_exact(&mut u32_buf).is_ok() {
-                self.program_cursor = u32::from_le_bytes(u32_buf);
-            }
-            let _ = read_f32_slice(&mut r, &mut self.macro_sketch);
-
-            // Optional trailing 384-Bit Conversational & 64-Bit Topic-Bridge extension
-            if r.read_exact(&mut self.conv_history).is_ok() {
-                let _ = read_f32_slice(&mut r, &mut self.vigesimal_sketch);
-                let _ = read_f32_slice(&mut r, &mut self.quadragesima_sketch);
-                let _ = read_f32_slice(&mut r, &mut self.semantic_bridge_sketch);
-            }
-        } else {
-            self.macro_history[MACRO_HISTORY_LEN - HISTORY_LEN..MACRO_HISTORY_LEN]
-                .copy_from_slice(&self.history);
-        }
+        r.read_exact(&mut self.conv_history)?;
+        read_f32_slice(&mut r, &mut self.vigesimal_sketch)?;
+        read_f32_slice(&mut r, &mut self.quadragesima_sketch)?;
+        read_f32_slice(&mut r, &mut self.semantic_bridge_sketch)?;
+        read_f32_slice(&mut r, &mut self.word_df)?;
+        r.read_exact(&mut u64_buf)?;
+        self.conversational_samples_seen = f64::from_le_bytes(u64_buf);
 
         Ok(())
     }
 }
 
-/// Filters common Spanish and English conversational question/filler words so 64-bit
-/// `topic_signature` and `primary_topic_word` lock onto salient subject words.
+/// Spanish and English grammatical function words and courtesy formulas. They carry no
+/// topic, so they are not used as bridge keys. Content words (verbs, nouns, ...) are kept
+/// and weighted by their learned rarity instead of being filtered by hand.
 #[inline]
-fn is_conversational_stopword(w: &[u8]) -> bool {
+fn is_function_word(w: &[u8]) -> bool {
     matches!(
         w,
+        // Spanish: articles, prepositions, pronouns, conjunctions, auxiliaries, question words
         b"de" | b"la" | b"el" | b"en" | b"un" | b"es" | b"al" | b"lo" | b"se" | b"su"
-            | b"mi" | b"tu" | b"si" | b"no" | b"ya" | b"me" | b"te" | b"le" | b"ni"
-            | b"que" | b"cual" | b"cuales" | b"como" | b"donde" | b"cuando" | b"quien"
-            | b"por" | b"para" | b"con" | b"una" | b"uno" | b"unos" | b"unas" | b"los"
-            | b"las" | b"del" | b"son" | b"fue" | b"era" | b"hay" | b"mas" | b"muy"
-            | b"pero" | b"sin" | b"sobre" | b"entre" | b"hasta" | b"desde" | b"todo"
-            | b"toda" | b"todos" | b"todas" | b"este" | b"esta" | b"estos" | b"ose"
-            | b"ese" | b"esa" | b"eso" | b"dime" | b"explica" | b"explicame" | b"puedes"
-            | b"podrias" | b"favor" | b"haz" | b"hacer" | b"crea" | b"crear" | b"escribe"
-            | b"escribir" | b"dame" | b"muestra" | b"calcula" | b"calcular" | b"encuentra"
-            | b"encontrar" | b"simula" | b"simular" | b"dibuja" | b"dibujar" | b"ordena"
-            | b"ordenar" | b"lista" | b"numeros" | b"numero" | b"funcion"
-            | b"programa" | b"codigo" | b"in" | b"on" | b"at" | b"to" | b"of" | b"is"
-            | b"it" | b"as" | b"be" | b"by" | b"or" | b"an" | b"do" | b"if" | b"my"
-            | b"so" | b"up" | b"we" | b"he" | b"what" | b"which" | b"where" | b"when"
-            | b"who" | b"how" | b"why" | b"the" | b"and" | b"for" | b"with" | b"from"
-            | b"that" | b"this" | b"are" | b"was" | b"were" | b"have" | b"has" | b"had"
-            | b"can" | b"could" | b"would" | b"should" | b"please" | b"tell" | b"explain"
-            | b"write" | b"make" | b"create" | b"give" | b"show" | b"about"
+            | b"sus" | b"mi" | b"mis" | b"tu" | b"tus" | b"si" | b"no" | b"ya" | b"me"
+            | b"te" | b"le" | b"les" | b"nos" | b"ni" | b"yo" | b"que" | b"cual" | b"cuales"
+            | b"como" | b"donde" | b"cuando" | b"quien" | b"cuanto" | b"por" | b"para"
+            | b"con" | b"una" | b"uno" | b"unos" | b"unas" | b"los" | b"las" | b"del"
+            | b"son" | b"fue" | b"era" | b"hay" | b"mas" | b"muy" | b"pero" | b"sin"
+            | b"sobre" | b"entre" | b"hasta" | b"desde" | b"este" | b"esta" | b"estos"
+            | b"estas" | b"ese" | b"esa" | b"eso" | b"esos" | b"esas" | b"ha" | b"he"
+            // Spanish courtesy formulas
+            | b"hola" | b"favor" | b"puedes" | b"podrias" | b"quiero" | b"necesito"
+            | b"gracias" | b"porfa"
+            // English
+            | b"in" | b"on" | b"at" | b"to" | b"of" | b"is" | b"it" | b"as" | b"be"
+            | b"by" | b"or" | b"an" | b"do" | b"if" | b"my" | b"so" | b"up" | b"we"
+            | b"what" | b"which" | b"where" | b"when" | b"who" | b"how" | b"why" | b"the"
+            | b"and" | b"for" | b"with" | b"from" | b"that" | b"this" | b"are" | b"was"
+            | b"were" | b"have" | b"has" | b"had" | b"can" | b"could" | b"would"
+            | b"should" | b"please" | b"hello" | b"hi" | b"you" | b"your"
     )
 }
 

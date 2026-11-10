@@ -27,69 +27,41 @@ Cualquier modificación futura a **Project-Logos** **DEBE** respetar estrictamen
 
 ---
 
-## 2. Mapa Detallado de la Memoria (`src/hdc_memory.rs`)
+## 2. Mapa de la Memoria (`src/hdc_memory.rs`)
 
-El archivo de checkpoint `checkpoints/logos_brain.bin` (~489 MB, formato mágico `LV5_8192`) persiste las siguientes estructuras:
+El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V3`, ~400 MB) guarda:
 
-1. **Espacio Hiperdimensional Continuo ($D = 8192$):**
-   - `byte_basis: Vec<HyperVector>` ($256 \times 8192$): Base ortogonal determinista generada con SplitMix64.
-   - `global_inertial_field: HyperVector` ($8192$): Memoria inercial perpetua (*No-Drop Law*).
-   - `active_context: HyperVector` ($8192$) y `ngram_trace: HyperVector` ($8192$): Estado excitado actual del grafo.
-   - `concept_nodes: Vec<HyperVector>` ($64 \times 8192$): Nodos conceptuales plásticos evaluados en GPU/CPU vía `candle_core::Tensor::matmul`.
-   - `write_projection: Vec<f32>` ($256 \times 8192$): Matriz de proyección de estado HDC a los 256 canales `u8`.
+1. **Espacio hiperdimensional ($D = 8192$):** `byte_basis` (256 × 8192, SplitMix/logístico determinista), `global_inertial_field` (*No-Drop Law*), `active_context`, `ngram_trace`, `concept_nodes` (64 × 8192) y `write_projection` (256 × 8192).
+2. **Horizontes de contexto** (tablas hash → 256 bytes): `byte_transition_field` (1 B), `trigram_sketch` (2 B), `pentagram_sketch` (4 B), `octagram_sketch` (7 B), `dodeca_sketch` (12 B), `vigesimal_sketch` (24 B) y `quadragesima_sketch` (48 B).
+3. **Puente conversacional por palabra** (`semantic_bridge_sketch`, 2 bancos Count-Min de 65 536 × 256): fila = hash(palabra de la pregunta, últimos `BRIDGE_CONTEXT_BYTES` = 3 bytes de la respuesta). Al generar, cada palabra vota ponderada por su IDF aprendido (`word_df`, `conversational_samples_seen`). Las palabras sin frecuencia aprendida no votan. Si la pregunta solo tiene palabras gramaticales, se usa el hash de sus bytes crudos (nunca una constante compartida).
+4. Se eliminaron `macro_sketch`, `program_cursor` y el puente antiguo indexado por (hash exacto de frase, posición en la respuesta): eran tablas de reproducción posicional, es decir, plantillas encubiertas.
 
-2. **Jerarquía de Horizontes Contextuales Multiescala (con Compuerta Consensual en 64 bits `f64`):**
-   - `byte_transition_field` (**1 byte / 8 bits**): $256 \times 256$.
-   - `trigram_sketch` (**2 bytes / 16 bits**): $4,096 \times 256$.
-   - `pentagram_sketch` (**4 bytes / 32 bits**): $32,768 \times 256$.
-   - `octagram_sketch` (**7 bytes / 56 bits**): $65,536 \times 256$.
-   - `dodeca_sketch` (**12 bytes / 96 bits**): $65,536 \times 256$.
-   - `vigesimal_sketch` (**24 bytes / 192 bits**): $65,536 \times 256$.
-   - `quadragesima_sketch` (**48 bytes / 384 bits**): $65,536 \times 256$.
-   - `macro_sketch` (**Fase estructural por concepto**): $65,536 \times 256$ (usado por `--write-snake`).
-   - `semantic_bridge_sketch` (**Puente Asociativo Conversacional Count-Min de 64 bits**): $131,072 \times 256$.
+**Protocolo de bytes:** conversación `P: <pregunta> R: <respuesta>` + `END_OF_SAMPLE` (0x03), texto libre `<texto>` + 0x03. El segmento de respuesta va de ` R: ` a 0x03, y el puente solo aprende dentro de él. La generación termina cuando el modelo emite 0x03.
 
 ---
 
-## 3. Diagnóstico Técnico del Comportamiento Actual (Por qué ocurre lo que el usuario observó)
+## 3. Datos y comandos
 
-Durante las pruebas interactivas con `--chat`, el usuario observó dos fenómenos clave que todo agente debe entender antes de tocar el código:
-
-### Fenómeno A: ¿Le dimos la respuesta de *Tic Tac Toe*?
-- **Sí, como par de entrenamiento en el corpus conversacional.** En [`src/conversation_corpus.rs`](src/conversation_corpus.rs) (`CONVERSATIONAL_FOUNDATION_PAIRS`) incluimos 31 pares `P: ... R: ...\n` (incluyendo `"P: Haz un juego de Tic Tac Toe R: ..."`), los cuales fueron entrenados mediante `step_mirror_cycle` junto con 150 diálogos descargados de Hugging Face (`bertin-project/alpaca-spanish` y `FreedomIntelligence/alpaca-gpt4-spanish`).
-- El modelo **no tiene un `if prompt == "Tic Tac Toe"`**, pero sí memorizó asociativamente la secuencia byte a byte de ese entrenamiento dentro de `semantic_bridge_sketch` bajo el hash de 64 bits `0x21EE017B15647C55` (correspondiente a las palabras `juego` + `tic` + `tac` + `toe`).
-
-### Fenómeno B: ¿Por qué falló `"hola, puedes hacerme una calculadora de suma?"` y por qué `"que"` imprimió un programa de ordenar vectores?
-1. **Sensibilidad del Hash Exacto de Frase (`topic_signature`):**
-   - En [`HdcMemory::flush_topic_word`](src/hdc_memory.rs#L385-L405), cada palabra que no está en `is_conversational_stopword` modifica `self.topic_signature` mediante:
-     ```rust
-     self.topic_signature = self.topic_signature.rotate_left(13) ^ h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-     ```
-   - Esto significa que `topic_signature` es un **hash exacto del conjunto ordenado de palabras del prompt**.
-   - Cuando el usuario escribió `"hola, puedes hacerme una calculadora de suma?"`, las palabras `hola`, `hacerme`, `calculadora`, `suma` produjeron el hash `0x834A39DAE25A51BF`.
-   - Como ese hash exacto jamás apareció durante el entrenamiento, `semantic_bridge_sketch` devolvió `0.0` en ambos bancos *Count-Min*, y el modelo intentó generar apoyándose únicamente en transiciones locales de N-gramas (`Construy b fn example() { fn counto gua entro de la partida: Jugador '{}' !"`).
-2. **Colisión de la Semilla Vacía al ingresar solo una *stopword* (`"que"`):**
-   - En [`is_conversational_stopword`](src/hdc_memory.rs#L1168-L1196), `"que"` es filtrada como *stopword*.
-   - Por lo tanto, al escribir solo `"que"`, `flush_topic_word` no actualizó `topic_signature`, dejándolo en su valor inicial de reinicio (`0x9E3779B97F4A7C15`).
-   - Durante el entrenamiento de `alpaca-spanish`, el último par cuyo prompt corto solo contenía palabras filtradas también dejó `topic_signature = 0x9E3779B97F4A7C15` (o colisionó con el ejemplo de `nums.sort()` / `sum`), provocando que `"que"` disparara ese bloque de código.
+- Los datasets están en `datasets.json` (repo, archivo, formato, grupo, peso). [`src/datasets.rs`](src/datasets.rs) los descarga con `hf-hub` y los lee en streaming. Los errores de descarga se informan, no se tragan, y **no hay corpus de respaldo embebido**: sin datos, `entrenar` falla con un mensaje.
+- 1 de cada 50 muestras de cada dataset (`HOLDOUT_EVERY`) se reserva para `logos evaluar` y nunca se entrena.
+- `checkpoints/progreso.json` guarda cuántas muestras se consumieron de cada dataset para reanudar.
+- CLI en español: `descargar`, `entrenar`, `evaluar`, `chat`, `preguntar`, `continuar`, `estado`, `ayuda` (ver `src/main.rs`).
 
 ---
 
-## 4. Hoja de Ruta para el Próximo Agente (Cómo lograr Generalización Composicional)
+## 4. Historia: por qué se rehízo (noviembre de 2026)
 
-Para que **Project-Logos** responda a preguntas formuladas de maneras nuevas (por ejemplo, `"hola, puedes hacerme una calculadora de suma?"`) sin requerir que la frase exacta haya sido vista antes:
+- El chat respondía bien solo a 31 pares escritos a mano (`conversation_corpus.rs`), entrenados 6 pasadas con más peso que los datos reales. `--write-snake` reproducía `snake_corpus.rs` por posición de byte. Ambos se borraron.
+- `"que"` devolvía el programa de ordenar porque en `"Ordena una lista de numeros"` **todas** las palabras estaban en la lista de stopwords (ajustada a esos pares). Su hash era la semilla vacía, igual que el de `"que"`.
+- `ensure_conversational_layer_trained` borraba el puente (`fill(0.0)`) cada vez y usaba solo 230 ejemplos de Hugging Face.
 
-1. **Reemplazar el XOR Global de Frase (`topic_signature`) por Superposición de Palabras Clave Individuales (*Bag-of-Words Count-Min Query*):**
-   - En lugar de consultar `semantic_bridge_sketch` con un único `topic_signature` que mezcla todas las palabras del prompt (donde una sola palabra extra como `"hola"` o `"hacerme"` cambia todo el hash), guarda una lista de los hashes de 64 bits de cada palabra significativa del prompt: `prompt_words: [u64; 8]`.
-   - En `apply_local_plasticity_full` y en `project_state_open_ended`, suma los potenciales asociativos sobre cada palabra individual $w_k \in \text{prompt\_words}$ ponderada por su rareza (IDF empírico). Así, `"hola, puedes hacerme un juego de tic tac toe"` compartirá los mismos atractores de `"tic"`, `"tac"`, `"toe"` aunque tenga palabras de saludo adicionales.
-2. **Fallback cuando `prompt_words` queda vacío (Prompts de solo *stopwords* como `"que"`):**
-   - Si al terminar `P: ... R: ` ninguna palabra superó el filtro de *stopwords*, usar el hash de los bytes crudos del prompt (`trimmed.bytes()`) en lugar de dejar la constante fija `0x9E3779B97F4A7C15`.
-3. **Ampliar `is_conversational_stopword` con verbos conversacionales de cortesía:**
-   - Añadir `"hola"`, `"puedes"`, `"podrias"`, `"hacerme"`, `"dime"`, `"por"`, `"favor"`, `"quiero"`, `"necesito"` a `is_conversational_stopword` para que las palabras de cortesía no desvíen el núcleo semántico del pedido.
-4. **Escalado del Entrenamiento en Hugging Face:**
-   - Aumentar el límite de muestras en [`Trainer::ensure_conversational_layer_trained`](src/trainer.rs) (actualmente 150 de `alpaca-spanish` + 80 de `alpaca-gpt4-spanish`) para cubrir miles de conceptos conversacionales y de programación.
+## 5. Hoja de ruta sugerida
 
----
+1. Medir con `logos evaluar` antes y después de cada cambio: *modelo* contra *constante*, y en respuestas *con puente* contra *sin puente*.
+2. Probar otros valores de `BRIDGE_CONTEXT_BYTES` (2–4) y del peso del puente (1.60 en `project_state_open_ended`), siempre midiendo con datos reservados.
+3. Las tablas hash colisionan mucho con cientos de MB de datos. Valorar aumentar cubetas dentro del presupuesto de RAM.
 
-## 5. Archivos que NO deben usarse ni re-activarse
-- `src/assistant_corpus.rs`: Archivo legado de una etapa anterior; actualmente **no está importado** en `main.rs` ni en `trainer.rs`. No re-introducir ningún clasificador de plantillas fijas.
+## 6. Prohibido reintroducir
+
+- Corpus de pares pregunta→respuesta escritos a mano, programas completos embebidos o cualquier tabla indexada por posición absoluta dentro de una respuesta.
+- Listas de stopwords con palabras de contenido elegidas para que ciertas preguntas funcionen.
