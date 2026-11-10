@@ -326,6 +326,16 @@ impl ChaosEngine {
             memory.prev2_byte,
             memory.prev_byte,
         );
+        self.collapse_from_potentials(input_byte, base_potentials, memory)
+    }
+
+    /// Same as [`Self::step_and_collapse`] but with the learned byte potentials already computed.
+    pub fn collapse_from_potentials(
+        &mut self,
+        input_byte: u8,
+        base_potentials: [f32; BYTE_VOCAB],
+        memory: &mut HdcMemory,
+    ) -> SwarmCollapseResult {
 
         let turbulence = self.turbulence_level.load();
         let coupling = self.sync_coupling.load();

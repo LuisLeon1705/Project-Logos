@@ -161,7 +161,15 @@ impl LogosTrainer {
         let pre_read_state = self.memory.active_context.clone();
 
         // 1. SWARM COLLAPSE (WRITE / BABBLE): 10 Chaotic Chains interfere to emit a byte
-        let collapse = self.chaos.step_and_collapse(prev1, &mut self.memory);
+        let scores = self.memory.component_scores(
+            &self.memory.active_context,
+            &self.memory.global_inertial_field,
+            &self.memory.history,
+        );
+        let potentials = HdcMemory::mix_components(&scores, &self.memory.active_mix());
+        let collapse = self
+            .chaos
+            .collapse_from_potentials(prev1, potentials, &mut self.memory);
         let emitted_byte = collapse.emitted_byte;
         let t_swarm = Instant::now();
 
@@ -170,7 +178,9 @@ impl LogosTrainer {
         let syntax_penalty = self.memory.syntactic_dissonance_penalty(emitted_byte);
         let t_reread = Instant::now();
 
-        // 3. ACTUAL READ PHASE: Perturb conceptual graph G with the real byte from the stream
+        // 3. ACTUAL READ PHASE: Perturb conceptual graph G with the real byte from the stream.
+        //    The mixer learns first, with the context (concept) it used to predict.
+        self.memory.update_mixer(&scores, &potentials, target_byte);
         let (initial_surprise, compression_gain, _winning_concept) =
             self.memory.read_byte(target_byte);
         let t_read = Instant::now();
@@ -550,6 +560,23 @@ impl LogosTrainer {
             );
         }
         println!("  (Δ positivo = el componente apagado sí aportaba; Δ ≈ 0 = no aporta.)");
+        let wins = &self.memory.concept_wins;
+        let total_wins: u64 = wins.iter().sum();
+        let used = wins.iter().filter(|&&w| w > 0).count();
+        let entropy: f64 = wins
+            .iter()
+            .filter(|&&w| w > 0)
+            .map(|&w| {
+                let p = w as f64 / total_wins.max(1) as f64;
+                -p * p.ln()
+            })
+            .sum();
+        println!(
+            "  Nodos conceptuales durante la evaluación: {} de {} ganaron alguna vez; equivalentes en uso: {:.1}",
+            used,
+            wins.len(),
+            entropy.exp()
+        );
         println!(
             "  Nota: los nodos conceptuales no tienen camino directo a la salida; solo influyen a través\n  del campo inercial que alimenta el estado 'hdc'. 'sin hdc' cubre los dos."
         );
@@ -575,7 +602,7 @@ impl LogosTrainer {
                 &self.memory.history,
             );
             for (k, (_, off)) in ABLATIONS.iter().enumerate() {
-                let mut w = self.memory.mix_weights;
+                let mut w = self.memory.active_mix();
                 for &i in off.iter() {
                     w[i] = 0.0;
                 }
@@ -703,6 +730,13 @@ impl LogosTrainer {
             let mut best_score = f32::NEG_INFINITY;
             let mut second_score = f32::NEG_INFINITY;
 
+            // Anti-loop penalty, relative to the scale of the potentials so it works whatever
+            // the learned mixing weights are: half the gap between the best and the mean
+            // candidate, once per earlier time this byte followed the same 12-byte context.
+            let max_p = potentials.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+            let mean_p = potentials.iter().sum::<f32>() / BYTE_VOCAB as f32;
+            let repeat_penalty = 0.5 * (max_p - mean_p).max(1e-3);
+
             for (b, &base_p) in potentials.iter().enumerate() {
                 let cand = b as u8;
                 // Printable ASCII, newline, UTF-8 bytes and the end-of-sample byte are allowed
@@ -710,13 +744,14 @@ impl LogosTrainer {
                     continue;
                 }
                 let mut wave = base_p;
-                // Anti-loop: discourage repeating the same byte in the same 12-byte context
                 if cand != b' ' && cand != b'\n' {
-                    for &(past_bucket, past_b) in &recent_dodecagrams {
-                        if past_bucket == dodeca_bucket && past_b == cand {
-                            wave -= 3.5;
-                        }
-                    }
+                    let repeats = recent_dodecagrams
+                        .iter()
+                        .filter(|&&(past_bucket, past_b)| {
+                            past_bucket == dodeca_bucket && past_b == cand
+                        })
+                        .count();
+                    wave -= repeat_penalty * repeats as f32;
                 }
                 for ch in self.chaos.chains.iter() {
                     wave += ((ch.phase_angle + (step as f64) * 0.43 + (b as f64) * 0.09).cos()
@@ -772,7 +807,7 @@ impl LogosTrainer {
     }
 
     /// Answers a question: reads `P: <pregunta> R: ` and generates until the model ends the turn.
-    pub fn answer(&mut self, question: &str, show_details: bool) -> Result<String> {
+    pub fn answer(&mut self, question: &str, max_len: usize, show_details: bool) -> Result<String> {
         let question = crate::datasets::collapse_whitespace(question);
         let input = format!("P: {} R: ", question);
         let (surprise, sync, entropy, node) = self.read_input(&input);
@@ -793,7 +828,7 @@ impl LogosTrainer {
             }
         }
 
-        let response = self.generate(Some(&question), 1500, true);
+        let response = self.generate(Some(&question), max_len, true);
         Ok(response.trim().to_string())
     }
 
@@ -804,7 +839,7 @@ impl LogosTrainer {
     }
 
     /// Interactive REPL.
-    pub fn run_chat(&mut self, show_details: bool) -> Result<()> {
+    pub fn run_chat(&mut self, max_len: usize, show_details: bool) -> Result<()> {
         println!("==========================================================================================");
         println!("  PROJECT-LOGOS :: CHAT (bytes aprendidos: {})", self.memory.total_steps_trained);
         println!("  Escribe una pregunta. '/continuar <texto>' continúa un texto sin formato pregunta/respuesta.");
@@ -827,11 +862,11 @@ impl LogosTrainer {
                 break;
             }
             if let Some(rest) = trimmed.strip_prefix("/continuar ") {
-                let out = self.continue_text(rest, 400);
+                let out = self.continue_text(rest, max_len);
                 println!("logos> {}{}\n", rest, out);
                 continue;
             }
-            let response = self.answer(trimmed, show_details)?;
+            let response = self.answer(trimmed, max_len, show_details)?;
             println!("logos> {}\n", response);
             compile_rust_block_if_present(&response);
         }

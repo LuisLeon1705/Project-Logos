@@ -87,6 +87,53 @@ pub const COMPONENT_NAMES: [&str; NUM_COMPONENTS] = [
 pub const DEFAULT_MIX: [f32; NUM_COMPONENTS] =
     [0.08, 0.16, 0.34, 0.55, 0.80, 1.15, 1.45, 1.75, 1.60, 1.0, -1.0];
 
+/// Decay of the running context mean used to center concept competition (~500 bytes).
+const CONTEXT_MEAN_DECAY: f32 = 0.998;
+
+/// Strength of the frequency penalty in concept competition. Measured on 400 KB: 0 -> 6 nodes
+/// in use, 1 -> 18, 3 -> 33 (out of 64), with no BPB cost.
+pub const CONCEPT_CONSCIENCE: f32 = 3.0;
+
+/// How the prediction components are combined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixerMode {
+    /// Hand-tuned weights inherited from the original code ([`DEFAULT_MIX`]), never updated.
+    Fija,
+    /// One weight vector learned online for every context.
+    Unica,
+    /// One weight vector per conceptual node; the node that won the last read selects it.
+    Concepto,
+}
+
+impl MixerMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "fija" => Some(Self::Fija),
+            "unica" | "única" => Some(Self::Unica),
+            "concepto" => Some(Self::Concepto),
+            _ => None,
+        }
+    }
+    fn to_byte(self) -> u8 {
+        match self {
+            Self::Fija => 0,
+            Self::Unica => 1,
+            Self::Concepto => 2,
+        }
+    }
+    fn from_byte(b: u8) -> Self {
+        match b {
+            1 => Self::Unica,
+            2 => Self::Concepto,
+            _ => Self::Fija,
+        }
+    }
+}
+
+/// Default learning rate of the online mixer (normalized update, see `update_mixer`).
+/// Measured on 400 KB: 0.005 -> 2.777 BPB, 0.02 -> 2.810, 0.08 -> 2.798.
+pub const DEFAULT_MIXER_LR: f32 = 0.005;
+
 /// Per-component scores for each of the 256 candidate bytes.
 #[derive(Clone)]
 pub struct ComponentScores {
@@ -211,8 +258,12 @@ pub struct HdcMemory {
     pub ngram_trace: HyperVector,
     /// Conceptual Attractor Prototypes ($64 \times 8192$) representing compressed byte patterns.
     pub concept_nodes: Vec<HyperVector>,
-    /// Concept activation/utility trace.
+    /// Running mean of `active_context`; concept nodes compete on the centered context.
+    pub context_mean: HyperVector,
+    /// Recent win frequency of each conceptual node (exponential average).
     pub concept_tension: [f32; NUM_CONCEPTS],
+    /// Wins of each node since this memory was created or loaded (diagnostics only).
+    pub concept_wins: [u64; NUM_CONCEPTS],
     /// Cached L2 norm of every concept node (only the node that changes is recomputed).
     pub concept_norms: [f32; NUM_CONCEPTS],
     /// Plastic associative projection: for byte `b`, entry `k` weighs HDC dimension
@@ -241,8 +292,14 @@ pub struct HdcMemory {
     pub conversational_samples_seen: f64,
     /// When false (chat / evaluation) reading a prompt does not update `word_df`.
     pub learning_enabled: bool,
-    /// Weights used to mix the prediction components into byte potentials.
-    pub mix_weights: [f32; NUM_COMPONENTS],
+    /// Mixing weights: one vector per conceptual node (only vector 0 is used in `Unica` mode).
+    pub mix_sets: Vec<[f32; NUM_COMPONENTS]>,
+    /// How the components are combined (fixed, one learned vector, or one per concept).
+    pub mixer_mode: MixerMode,
+    /// Learning rate of the online mixer.
+    pub mixer_lr: f32,
+    /// Conceptual node that won the last `read_byte` (selects the mixing vector).
+    pub last_concept: usize,
     /// Rolling 12-byte history buffer (`history[11]` is most recent `prev1`).
     pub history: [u8; HISTORY_LEN],
     /// Rolling 48-byte (384-bit) conversational history buffer.
@@ -317,7 +374,9 @@ impl HdcMemory {
             ngram_trace: HyperVector::zeros(),
             concept_norms: std::array::from_fn(|i| concept_nodes[i].norm()),
             concept_nodes,
-            concept_tension: [0.1f32; NUM_CONCEPTS],
+            context_mean: HyperVector::zeros(),
+            concept_tension: [1.0 / NUM_CONCEPTS as f32; NUM_CONCEPTS],
+            concept_wins: [0; NUM_CONCEPTS],
             write_projection,
             byte_transition_field: vec![0.0f32; BYTE_VOCAB * BYTE_VOCAB],
             trigram_sketch: vec![0.0f32; TRIGRAM_BUCKETS * BYTE_VOCAB],
@@ -330,7 +389,10 @@ impl HdcMemory {
             word_df: vec![0.0f32; WORD_DF_BUCKETS],
             conversational_samples_seen: 0.0,
             learning_enabled: true,
-            mix_weights: DEFAULT_MIX,
+            mix_sets: vec![DEFAULT_MIX; NUM_CONCEPTS],
+            mixer_mode: MixerMode::Fija,
+            mixer_lr: DEFAULT_MIXER_LR,
+            last_concept: 0,
             history: [b' '; HISTORY_LEN],
             conv_history: [b' '; CONV_HISTORY_LEN],
             prev_conv_history: [b' '; CONV_HISTORY_LEN],
@@ -698,16 +760,37 @@ impl HdcMemory {
             self.active_context.data[i] = v / (1.0 + v.abs() * 0.35);
         }
 
-        let ctx_ref = &self.active_context;
+        // Nodes compete on the context minus its running mean. Every context shares a strong
+        // common direction (the inertial field, average text); without centering, the node
+        // aligned with it wins every time and the other 63 never learn.
+        let mut centered = HyperVector::zeros();
+        for ((m, c), &x) in self
+            .context_mean
+            .data
+            .iter_mut()
+            .zip(centered.data.iter_mut())
+            .zip(self.active_context.data.iter())
+        {
+            *m = CONTEXT_MEAN_DECAY * *m + (1.0 - CONTEXT_MEAN_DECAY) * x;
+            *c = x - *m;
+        }
+        let ctx_ref = &centered;
         let ctx_norm = ctx_ref.norm();
         let mut best_idx = 0usize;
         let mut best_sim = f32::NEG_INFINITY;
+        let mut best_biased = f32::NEG_INFINITY;
         let mut sum_sim = 0.0f32;
+        let fair_share = 1.0 / NUM_CONCEPTS as f32;
+        let conscience = CONCEPT_CONSCIENCE;
 
         for (i, node) in self.concept_nodes.iter().enumerate() {
             let s = ctx_ref.dot(node) / (ctx_norm * self.concept_norms[i]);
             sum_sim += s.abs();
-            if s > best_sim {
+            // Frequency-sensitive competition ("conscience", DeSieno 1988): a node that wins
+            // more than its fair share is handicapped, so no single node takes every input.
+            let biased = s + conscience * (fair_share - self.concept_tension[i]);
+            if biased > best_biased {
+                best_biased = biased;
                 best_sim = s;
                 best_idx = i;
             }
@@ -720,15 +803,16 @@ impl HdcMemory {
         let initial_surprise = (0.55 * raw_novelty + 0.45 * freq_surprise).clamp(0.05, 1.0);
 
         let adapt_rate = (0.06 * initial_surprise).clamp(0.008, 0.10);
-        self.concept_nodes[best_idx].bundle_weighted(
-            &self.active_context,
-            1.0 - adapt_rate,
-            adapt_rate,
-        );
-        self.concept_tension[best_idx] = 0.98 * self.concept_tension[best_idx] + 0.02;
+        self.concept_nodes[best_idx].bundle_weighted(&centered, 1.0 - adapt_rate, adapt_rate);
+        // concept_tension = recent win frequency of each node (sums to 1 over the nodes).
+        for (i, t) in self.concept_tension.iter_mut().enumerate() {
+            *t = 0.999 * *t + if i == best_idx { 0.001 } else { 0.0 };
+        }
+        self.concept_wins[best_idx] += 1;
         self.concept_norms[best_idx] = self.concept_nodes[best_idx].norm();
+        self.last_concept = best_idx;
 
-        let post_sim = self.active_context.dot(&self.concept_nodes[best_idx])
+        let post_sim = centered.dot(&self.concept_nodes[best_idx])
             / (ctx_norm * self.concept_norms[best_idx]);
         let delta_sim = (post_sim - best_sim).max(0.0);
         let cluster_separation = (post_sim - mean_sim).max(0.0);
@@ -739,7 +823,7 @@ impl HdcMemory {
         let retention = 0.996f32;
         let injection = 0.004f32;
         for i in 0..HDC_DIM {
-            let res_i = self.active_context.data[i] - node_ref.data[i];
+            let res_i = centered.data[i] - node_ref.data[i];
             let v = self.global_inertial_field.data[i] * retention + res_i * injection;
             self.global_inertial_field.data[i] = v / (1.0 + v.abs() * 0.35);
         }
@@ -922,8 +1006,55 @@ impl HdcMemory {
         potentials
     }
 
+    /// Mixing weights in use for the current context.
+    pub fn active_mix(&self) -> [f32; NUM_COMPONENTS] {
+        match self.mixer_mode {
+            MixerMode::Fija => DEFAULT_MIX,
+            MixerMode::Unica => self.mix_sets[0],
+            MixerMode::Concepto => self.mix_sets[self.last_concept],
+        }
+    }
+
+    /// Online mixer update (single-layer, local; no gradient flows anywhere else):
+    /// softmax(potentials) is the predicted distribution, and each weight moves toward the
+    /// components that scored the true byte higher than they scored on average.
+    /// The step is normalized by the size of that difference so the rate does not depend
+    /// on the scale of the tables.
+    pub fn update_mixer(
+        &mut self,
+        scores: &ComponentScores,
+        potentials: &[f32; BYTE_VOCAB],
+        target: u8,
+    ) {
+        if self.mixer_mode == MixerMode::Fija || !self.learning_enabled {
+            return;
+        }
+        let max = potentials.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+        let mut probs = [0.0f32; BYTE_VOCAB];
+        let mut total = 0.0f32;
+        for (p, &v) in probs.iter_mut().zip(potentials.iter()) {
+            *p = (v - max).exp();
+            total += *p;
+        }
+        let mut grad = [0.0f32; NUM_COMPONENTS];
+        let mut norm = 1.0f32;
+        for (i, comp) in scores.c.iter().enumerate() {
+            let expected: f32 = comp.iter().zip(probs.iter()).map(|(c, p)| c * p).sum::<f32>() / total;
+            grad[i] = comp[target as usize] - expected;
+            norm += grad[i] * grad[i];
+        }
+        let set = match self.mixer_mode {
+            MixerMode::Concepto => self.last_concept,
+            _ => 0,
+        };
+        let step = self.mixer_lr / norm;
+        for (w, g) in self.mix_sets[set].iter_mut().zip(grad.iter()) {
+            *w = (*w + step * g).clamp(-20.0, 20.0);
+        }
+    }
+
     /// Projects the HDC state, prompt anchor and rolling histories into 256 byte potentials
-    /// using the current mixing weights (`mix_weights`).
+    /// using the mixing weights of the current context.
     pub fn project_state_open_ended(
         &self,
         state: &HyperVector,
@@ -931,7 +1062,7 @@ impl HdcMemory {
         history: &[u8; HISTORY_LEN],
     ) -> [f32; BYTE_VOCAB] {
         let scores = self.component_scores(state, prompt_anchor, history);
-        Self::mix_components(&scores, &self.mix_weights)
+        Self::mix_components(&scores, &self.active_mix())
     }
 
     /// Projects an HDC state vector ($D = 8192$) and rolling 12-byte history into 256 byte-channel resonances.
@@ -1135,6 +1266,12 @@ impl HdcMemory {
             write_f32_slice(&mut w, &self.semantic_bridge_sketch)?;
             write_f32_slice(&mut w, &self.word_df)?;
             w.write_all(&self.conversational_samples_seen.to_le_bytes())?;
+            w.write_all(&[self.mixer_mode.to_byte()])?;
+            w.write_all(&self.mixer_lr.to_le_bytes())?;
+            for set in &self.mix_sets {
+                write_f32_slice(&mut w, set)?;
+            }
+            write_f32_slice(&mut w, &self.context_mean.data)?;
             w.flush()?;
         }
         fs::rename(&tmp_path, path)
@@ -1226,6 +1363,22 @@ impl HdcMemory {
         read_f32_slice(&mut r, &mut self.word_df)?;
         r.read_exact(&mut u64_buf)?;
         self.conversational_samples_seen = f64::from_le_bytes(u64_buf);
+        // The mixer section was added later in V4; brains without it keep the fixed weights.
+        let mut mode = [0u8; 1];
+        if !legacy_v3 && r.read_exact(&mut mode).is_ok() {
+            self.mixer_mode = MixerMode::from_byte(mode[0]);
+            let mut lr = [0u8; 4];
+            r.read_exact(&mut lr)?;
+            self.mixer_lr = f32::from_le_bytes(lr);
+            for set in self.mix_sets.iter_mut() {
+                read_f32_slice(&mut r, set)?;
+            }
+            if read_f32_slice(&mut r, &mut self.context_mean.data).is_err() {
+                self.context_mean = HyperVector::zeros();
+            }
+        } else {
+            self.mixer_mode = MixerMode::Fija;
+        }
 
         Ok(())
     }

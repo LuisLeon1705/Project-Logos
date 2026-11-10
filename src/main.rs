@@ -50,7 +50,12 @@ OPCIONES
   --telemetria <bytes>      Bytes entre informes de entrenamiento (por defecto 20000)
   --muestras <N>            Muestras por dataset al evaluar (por defecto 30)
   --semilla <N>             Semilla fija del enjambre caótico (resultados reproducibles)
-  --largo <N>               Bytes máximos a generar con 'continuar' (por defecto 400)
+  --mezcla <modo>           Cómo se combinan los componentes en un cerebro nuevo:
+                            unica (por defecto: un vector de pesos aprendido en línea),
+                            concepto (un vector por nodo conceptual) o fija (pesos originales)
+  --mezcla-lr <x>           Tasa de aprendizaje de la mezcla (por defecto 0.005)
+  --largo <N>               Bytes máximos por respuesta (chat/preguntar: 800, continuar: 400).
+                            La respuesta termina antes si el modelo emite su fin de turno.
   --detalles                En chat/preguntar muestra qué palabras reconoció
   --cerebro <ruta>          Archivo del cerebro (por defecto checkpoints/logos_brain.bin)
   --datasets <ruta>         Registro de datasets (por defecto datasets.json)
@@ -78,6 +83,8 @@ struct Cli {
     telemetria: Option<usize>,
     muestras: Option<usize>,
     semilla: Option<u64>,
+    mezcla: Option<hdc_memory::MixerMode>,
+    mezcla_lr: Option<f32>,
     largo: Option<usize>,
     detalles: bool,
     cerebro: Option<PathBuf>,
@@ -116,6 +123,14 @@ fn parse_cli() -> Result<Cli> {
             }
             "--muestras" => cli.muestras = Some(value(&mut i, a)?.parse().context("--muestras")?),
             "--semilla" => cli.semilla = Some(value(&mut i, a)?.parse().context("--semilla")?),
+            "--mezcla" => {
+                let v = value(&mut i, a)?;
+                cli.mezcla = Some(
+                    hdc_memory::MixerMode::parse(&v)
+                        .with_context(|| format!("Modo de mezcla desconocido: {}", v))?,
+                );
+            }
+            "--mezcla-lr" => cli.mezcla_lr = Some(value(&mut i, a)?.parse().context("--mezcla-lr")?),
             "--largo" => cli.largo = Some(value(&mut i, a)?.parse().context("--largo")?),
             "--detalles" => cli.detalles = true,
             "--cerebro" => cli.cerebro = Some(PathBuf::from(value(&mut i, a)?)),
@@ -227,7 +242,11 @@ fn open_sources(cli: &Cli) -> Result<Vec<WeightedSource>> {
 }
 
 fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
-    let memory = HdcMemory::new(select_compute_device())?;
+    let mut memory = HdcMemory::new(select_compute_device())?;
+    memory.mixer_mode = cli.mezcla.unwrap_or(hdc_memory::MixerMode::Unica);
+    if let Some(lr) = cli.mezcla_lr {
+        memory.mixer_lr = lr;
+    }
     let chaos = match cli.semilla {
         Some(seed) => ChaosEngine::with_seed(seed as u128),
         None => ChaosEngine::new(),
@@ -385,11 +404,11 @@ fn run() -> Result<()> {
             // Never saved afterwards: evaluation must not change the brain on disk.
             t.evaluate(&mut sources, cli.muestras.unwrap_or(30))
         }
-        "chat" => trained_trainer(&cli)?.run_chat(cli.detalles),
+        "chat" => trained_trainer(&cli)?.run_chat(cli.largo.unwrap_or(800), cli.detalles),
         "preguntar" => {
             let q = cli.text.clone().context("Uso: logos preguntar \"tu pregunta\"")?;
             let mut t = trained_trainer(&cli)?;
-            let r = t.answer(&q, cli.detalles)?;
+            let r = t.answer(&q, cli.largo.unwrap_or(800), cli.detalles)?;
             println!("\nlogos> {}\n", r);
             trainer::compile_rust_block_if_present(&r);
             Ok(())
