@@ -1,0 +1,13 @@
+[package]
+name = "cudarc_probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "cuda-version-from-build-system", "fallback-dynamic-loading"] }
+
+[profile.release]
+opt-level = 3
+
+# Crate independiente: no forma parte del build de project-logos.
+[workspace]

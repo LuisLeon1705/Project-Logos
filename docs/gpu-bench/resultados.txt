@@ -1,0 +1,123 @@
+Salidas crudas de las mediciones del 10/11/2026 (RTX 3070, Ryzen 7 5800X, Windows 11, CUDA 13.2).
+
+=== logos_gpu_bench.exe (v1), CPU libre ===
+GPU: NVIDIA GeForce RTX 3070, 46 SMs, L2 4096 KB, 8.6 GB, driver CUDA 13030, runtime 13030
+== 1. Latencias (driver WDDM) ==
+  kernel vacío + sincronizar:          mediana 11.2 us  p10 6.9  p90 23.5  p99 30.0
+  5000 kernels vacíos encadenados:     7.10 us por kernel
+  copiar 4 bytes GPU->CPU (síncrono):  mediana 8.4 us  p90 24.3
+  grafo de 6 kernels + sincronizar:    mediana 9.9 us  p90 17.2
+  6 kernels sueltos + sincronizar:     mediana 43.9 us  p90 52.4
+
+Tablas compartidas: 411.3 MB (+ base 8 MB, nodos 2 MB, proyección 1 MB)
+Estado por flujo: 491.2 KB
+
+== 2. Paso sintético por lotes (5 kernels + aplicar nodos por paso) ==
+      B   us/paso   us/byte-flujo   bytes/s totales   [scores chains collapse read nodes plastic] us
+      1     349.3      349.343              2863      [60 75 31 153 10 9]
+      8     439.5       54.933             18204      [62 153 31 159 22 16]
+     32     910.0       28.437             35165      [73 582 33 215 11 13]
+    128    3013.1       23.540             42481      [107 2222 87 547 20 24]
+    256    5899.7       23.046             43392      [195 4357 170 1103 21 37]
+    512   11607.9       22.672             44108      [364 8645 387 2124 30 73]
+   1024   22699.5       22.167             45111      [764 17190 721 3903 21 116]
+   2048   44546.3       21.751             45975      [1367 33838 1319 6800 20 216]
+   4096   86685.4       21.163             47251      [2709 67735 2642 13302 20 414]
+   8192  173409.5       21.168             47241      [5390 135531 5264 25064 16 774]
+
+=== logos_gpu_bench.exe (v1), CPU al 100% por otro proceso ===
+GPU: NVIDIA GeForce RTX 3070, 46 SMs, L2 4096 KB, 8.6 GB, driver CUDA 13030, runtime 13030
+== 1. Latencias (driver WDDM) ==
+  kernel vacío + sincronizar:          mediana 11.4 us  p10 11.1  p90 19.3  p99 41.6
+  5000 kernels vacíos encadenados:     13.14 us por kernel
+  copiar 4 bytes GPU->CPU (síncrono):  mediana 12.6 us  p90 22.3
+  grafo de 6 kernels + sincronizar:    mediana 15.3 us  p90 32.3
+  6 kernels sueltos + sincronizar:     mediana 54.3 us  p90 107.3
+
+Tablas compartidas: 411.3 MB (+ base 8 MB, nodos 2 MB, proyección 1 MB)
+Estado por flujo: 491.2 KB
+
+== 2. Paso sintético por lotes (5 kernels + aplicar nodos por paso) ==
+      B   us/paso   us/byte-flujo   bytes/s totales   [scores chains collapse read nodes plastic] us
+      1     345.5      345.465              2895      [62 75 31 152 10 9]
+      8     431.7       53.957             18533      [73 152 31 159 11 24]
+     32     892.6       27.895             35849      [83 577 32 208 12 13]
+    128    2958.8       23.116             43261      [124 2170 88 541 20 24]
+    256    5826.8       22.761             43935      [215 4318 171 1097 21 37]
+    512   11424.6       22.314             44816      [377 8568 350 2082 21 75]
+   1024   22353.6       21.830             45809      [714 17014 699 3795 20 116]
+   2048   43861.8       21.417             46692      [1386 33988 1319 6836 28 208]
+   4096   86964.5       21.232             47100      [2771 67841 2628 13408 26 403]
+   8192  173778.3       21.213             47141      [5436 136643 5344 25247 21 758]
+
+=== logos_gpu_bench_v2.exe, CPU libre ===
+GPU: NVIDIA GeForce RTX 3070, 46 SMs, L2 4096 KB
+GEMM: FP32
+Estado por flujo: 534.6 KB
+      B   us/paso   us/byte-flujo   bytes/s totales   [proj scores submap chains collapse read_a sims winner group nodes read_b plastic] us
+      1     215.5      215.504              4640      [33 17 72 9 6 47 9 26 5 11 12 8]
+      8     325.3       40.667             24590      [29 10 105 24 6 59 20 49 5 10 19 9]
+     32     568.4       17.763             56298      [115 10 132 92 8 100 21 49 6 11 26 12]
+    128    1093.6        8.543            117049      [123 14 133 365 11 245 35 52 10 23 76 23]
+    256    1751.1        6.840            146194      [137 18 134 692 15 436 44 52 16 34 137 71]
+    512    3133.6        6.120            163392      [130 29 134 1380 24 891 106 51 27 57 275 59]
+   1024    6146.0        6.002            166614      [229 51 287 2745 38 1768 143 52 49 98 582 119]
+   2048   12018.7        5.869            170401      [342 116 535 5537 72 3485 239 50 109 183 1155 196]
+   4096   24020.8        5.864            170519      [681 178 1107 11146 119 7016 484 57 190 395 2281 408]
+   8192   49638.4        6.059            165034      [1349 347 3863 22209 242 14228 918 59 379 747 4532 805]
+
+=== logos_gpu_bench_v2.exe, CPU al 100% por otro proceso ===
+GPU: NVIDIA GeForce RTX 3070, 46 SMs, L2 4096 KB
+GEMM: FP32
+Estado por flujo: 534.6 KB
+      B   us/paso   us/byte-flujo   bytes/s totales   [proj scores submap chains collapse read_a sims winner group nodes read_b plastic] us
+      1     224.2      224.190              4461      [40 20 84 9 7 48 9 29 7 16 13 19]
+      8     329.0       41.124             24317      [57 20 113 24 7 59 20 51 5 10 25 9]
+     32     667.6       20.863             47931      [157 12 133 91 8 109 21 49 8 11 33 13]
+    128    1095.6        8.559            116830      [189 14 133 363 11 251 35 52 10 22 81 23]
+    256    1759.2        6.872            145517      [196 18 134 727 16 426 44 52 16 34 152 42]
+    512    3141.3        6.135            162988      [195 29 134 1400 23 874 96 51 27 57 301 59]
+   1024    6121.6        5.978            167278      [297 51 277 2770 38 1775 148 52 49 99 577 119]
+   2048   12022.6        5.870            170346      [412 128 531 5554 72 3498 239 51 104 183 1155 196]
+   4096   23978.9        5.854            170817      [713 178 1100 11098 119 7005 512 56 184 402 2269 416]
+   8192   49612.5        6.056            165120      [1352 347 3861 22262 239 14106 918 59 425 742 4535 820]
+
+=== logos_gpu_bench_v2.exe con LOGOS_TF32=1 ===
+GPU: NVIDIA GeForce RTX 3070, 46 SMs, L2 4096 KB
+GEMM: TF32 (tensor cores)
+Estado por flujo: 534.6 KB
+      B   us/paso   us/byte-flujo   bytes/s totales   [proj scores submap chains collapse read_a sims winner group nodes read_b plastic] us
+      1     227.9      227.937              4387      [18 11 74 9 6 48 9 27 5 11 12 12]
+      8     329.5       41.184             24281      [30 10 101 24 6 59 18 49 5 10 19 10]
+     32     487.5       15.235             65637      [38 10 132 92 8 89 19 69 6 11 26 12]
+    128    1031.4        8.058            124098      [38 14 133 357 11 235 46 76 10 21 76 23]
+    256    1715.1        6.700            149265      [47 19 134 747 15 440 42 52 16 33 147 36]
+    512    3209.5        6.269            159524      [106 30 134 1427 34 893 163 51 27 57 317 59]
+   1024    6228.9        6.083            164394      [140 51 288 2817 38 1800 158 51 60 101 588 129]
+   2048   12106.7        5.911            169163      [233 93 548 5709 71 3599 216 51 99 200 1167 211]
+   4096   24382.7        5.953            167988      [432 235 1138 11402 177 7180 468 56 195 361 2341 424]
+   8192   50296.8        6.140            162873      [801 414 4065 22848 247 14535 747 64 411 767 4703 827]
+
+=== cudarc 0.19.10 (crate aislado), CPU libre ===
+dispositivo: NVIDIA GeForce RTX 3070
+cudarc: kernel vacío + sincronizar: mediana 10.5 us, p90 11.0 us
+cudarc: 5000 lanzamientos encadenados: 6.75 us por kernel
+comprobación: x[0] = 5000 (esperado 5000)
+(con la CPU ocupada: 15.3 us / p90 26.6 us; 12.72 us por kernel)
+
+=== cargo build --release --features cuda (candle-core 0.8.4 -> cudarc 0.13.9) ===
+error: failed to run custom build command for `cudarc v0.13.9`
+  thread 'main' (25744) panicked at C:\Users\<usuario>\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\cudarc-0.13.9\build.rs:92:14:
+  Unsupported cuda toolkit version: `13.2`. Please raise a github issue.
+EXIT=101
+
+=== candle-core 0.11.1 --features cuda (cudarc 0.19.10), sin apaño ===
+  C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2\bin/../include/cccl\cuda/std/__cccl/preprocessor.h(23): fatal error C1189: #error:  MSVC/cl.exe with traditional preprocessor is used. This may lead to unexpected compilation errors. Please switch to the standard conforming preprocessor by passing `/Zc:preprocessor` to cl.exe. You can define CCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING to suppress this warning.
+  Error: CompilationFailed { path: "src\\reduce.cu", message: "nvcc error:\n\n" }
+EXIT=101
+
+=== candle-core 0.11.1 con NVCC_APPEND_FLAGS=-Xcompiler /Zc:preprocessor ===
+  C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2\bin/../include/cccl\cub/device/device_scan.cuh(184): error: name followed by "::" must be a class or namespace name
+  1 error detected in the compilation of "src/moe/moe_wmma.cu".
+  Error: CompilationFailed { path: "src/moe/moe_wmma.cu", message: "nvcc error:\n\n" }
+EXIT=101
