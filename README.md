@@ -27,7 +27,7 @@ Núcleo experimental, escrito desde cero en **Rust (edición 2024)**, que aprend
 | Comando | Qué hace |
 | :--- | :--- |
 | `descargar` | Descarga los datasets activos de [`datasets.json`](datasets.json) a la caché de Hugging Face (`~/.cache/huggingface/hub`). Si uno falla, lo dice claramente. |
-| `entrenar` | Mezcla los datasets descargados según su `peso` y entrena hasta Ctrl+C, `--minutos N` o `--bytes N`. Guarda cada 10 min y al salir. Recuerda cuántas muestras leyó de cada dataset y continúa ahí. |
+| `entrenar` | Mezcla los datasets descargados según su `peso` y entrena hasta Ctrl+C, `--minutos N` o `--bytes N`. Usa varios lectores en paralelo (`--hilos`, por defecto los núcleos físicos). Guarda cada 10 min y al salir. Recuerda cuántas muestras leyó de cada dataset y continúa ahí. |
 | `evaluar` | Mide **bits por byte** (BPB, menor es mejor) en muestras **reservadas** (1 de cada 50 por dataset, nunca entrenadas), frente a deflate -9 de cada muestra. Incluye una ablación: cuánto empeora al apagar cada componente (hdc, puente, horizontes largos) y cuántos nodos conceptuales se usan. No modifica el cerebro guardado. Con `--semilla N` es reproducible. |
 | `medir` | Velocidad: µs por byte de cada fase del ciclo (lectura, enjambre, proyección, plasticidad). |
 | `chat` | Conversación interactiva. `/continuar <texto>` continúa un texto libre. |
@@ -113,14 +113,26 @@ Cada predicción combina 11 componentes: la lectura del estado hiperdimensional 
 
 En el cerebro por defecto, quitar el puente empeora las respuestas en +0.090 BPB; quitar los horizontes de 12–48 bytes, +0.037; quitar `hdc`, +0.014.
 
-Velocidad (`logos medir`, Ryzen 7 5800X): **137 µs/byte (~7 300 B/s)**, frente a 925 µs/byte (~1 080 B/s) en la versión original. La optimización no cambió el modelo: el mismo cerebro da el mismo BPB con el binario viejo y con el nuevo.
+Velocidad (Ryzen 7 5800X): un lector hace **137 µs/byte (~7 300 B/s)**, frente a 925 µs/byte (~1 080 B/s) en la versión original. La optimización no cambió el modelo: el mismo cerebro da el mismo BPB con el binario viejo y con el nuevo.
+
+### Entrenamiento con varios lectores
+
+`entrenar` usa por defecto un lector por núcleo físico (8 en un 5800X). Cada uno tiene su copia del cerebro y lee muestras distintas. Cada 16 KB por lector (`--ronda`), lo aprendido se fusiona: las tablas de conteo suman los cambios de todos y los pesos de la mezcla se promedian. Con semilla fija el resultado no depende de qué hilo vaya más rápido.
+
+| 2 MB, semilla 1 | B/s | BPB total | BPB respuestas |
+| :--- | ---: | ---: | ---: |
+| 1 lector | ~7 300 | 2.328 | 2.528 |
+| **8 lectores, rondas de 16 KB (por defecto)** | **~32 800** | **2.327** | **2.524** |
+| 8 lectores, rondas de 64 KB | ~37 700 | 2.351 | 2.543 |
+
+16 lectores (hilos lógicos) va más lento que 8 (~15 000 B/s en 1 MB): comparten núcleo y caché.
 
 ---
 
 ## Qué esperar (honestamente)
 
 - En el fondo es un **predictor de bytes por contexto** (n-gramas con hashing) más un estado hiperdimensional y un puente por palabra. **No razona ni entiende.** Con suficiente entrenamiento produce texto con la forma del idioma y fragmentos relacionados con las palabras de la pregunta.
-- A ~7 300 bytes/s, una pasada completa por los datasets de chat (~170 MB) lleva unas 6.5 horas, y por TinyStories completo (2.2 GB) unos 3.5 días. Entrena por sesiones: el progreso se conserva.
+- A ~32 000 bytes/s (8 lectores), una pasada por los datasets de chat (~170 MB) lleva ~1.5 horas y por TinyStories completo (2.2 GB) ~20 horas. Entrena por sesiones: el progreso se conserva.
 - Las tablas hash tienen tamaño fijo y comparten cubetas entre contextos distintos. Cuanto más se entrena, más colisiones.
 - Usa `.\logos evaluar` para medir el progreso con datos no vistos en vez de fiarte de respuestas sueltas.
 - Con 2 MB entrenados las respuestas todavía son una mezcla de fragmentos e idiomas sin sentido. Que el BPB baje no significa que vaya a responder bien: significa que predice mejor el siguiente byte.

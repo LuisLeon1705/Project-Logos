@@ -346,6 +346,165 @@ impl LogosTrainer {
         Ok(())
     }
 
+    /// Multi-stream training. `workers` readers each get their own copy of the brain and their
+    /// own stream state, and read different samples during a round (`round_bytes` each, in
+    /// parallel threads). After every round their learning is merged into `self.memory`
+    /// (see [`HdcMemory::merge_learning`]) and copied back to every reader.
+    /// With a fixed seed the result does not depend on thread timing.
+    pub fn train_parallel(
+        &mut self,
+        sources: &mut [WeightedSource],
+        limits: TrainLimits,
+        stop: Arc<AtomicBool>,
+        workers: usize,
+        round_bytes: usize,
+        seed: u64,
+    ) -> Result<()> {
+        let workers = workers.max(1);
+        self.memory.learning_enabled = true;
+        let mut readers: Vec<LogosTrainer> = (0..workers)
+            .map(|k| {
+                let chaos = ChaosEngine::with_seed(seed as u128 + k as u128);
+                LogosTrainer::new(self.config.clone(), self.memory.clone(), chaos)
+            })
+            .collect();
+
+        println!("==========================================================================================");
+        println!(
+            "  PROJECT-LOGOS :: ENTRENAMIENTO EN PARALELO ({} lectores, rondas de {} KB por lector)",
+            workers,
+            round_bytes / 1024
+        );
+        println!(
+            "  Cerebro: '{}' | Ctrl+C guarda y sale",
+            self.config.checkpoint_path.display()
+        );
+        for ws in sources.iter() {
+            println!(
+                "  · {:<20} peso {} | reanuda en la muestra {}",
+                ws.source.name, ws.weight, ws.source.consumed
+            );
+        }
+        println!("==========================================================================================");
+
+        let start = Instant::now();
+        let mut last_save = Instant::now();
+        let mut session_bytes: u64 = 0;
+        let mut next_telemetry = self.config.telemetry_interval as u64;
+        let mut cursor = MixCursor::default();
+        let mut merge_time = 0.0f64;
+
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                println!("\n[Ctrl+C] Deteniendo y guardando...");
+                break;
+            }
+            if limits.max_duration.is_some_and(|d| start.elapsed() >= d) {
+                break;
+            }
+            let budget = match limits.max_bytes {
+                Some(m) if session_bytes >= m => break,
+                Some(m) => (((m - session_bytes) as usize).div_ceil(workers)).min(round_bytes),
+                None => round_bytes,
+            };
+
+            // 1. Hand out this round's samples, following the dataset weights.
+            let mut batches: Vec<Vec<String>> = vec![Vec::new(); workers];
+            for batch in batches.iter_mut() {
+                let mut bytes = 0usize;
+                while bytes < budget {
+                    let sample = next_mixed_sample(sources, &mut cursor)?;
+                    bytes += sample.len();
+                    batch.push(sample);
+                }
+            }
+
+            // 2. Every reader learns from its own samples, in parallel.
+            let stop_ref = &stop;
+            let processed: Vec<u64> = std::thread::scope(|scope| {
+                let handles: Vec<_> = readers
+                    .iter_mut()
+                    .zip(batches.iter())
+                    .map(|(reader, batch)| {
+                        std::thread::Builder::new()
+                            .stack_size(64 * 1024 * 1024)
+                            .spawn_scoped(scope, move || {
+                                let mut n = 0u64;
+                                for sample in batch {
+                                    if stop_ref.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    for byte in sample.bytes() {
+                                        reader.step_mirror_cycle(byte);
+                                        n += 1;
+                                    }
+                                }
+                                n
+                            })
+                            .expect("no se pudo crear un hilo lector")
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap_or(0)).collect()
+            });
+            session_bytes += processed.iter().sum::<u64>();
+
+            // 3. Merge what they learned and give everyone the merged brain.
+            let t_merge = Instant::now();
+            {
+                let refs: Vec<&HdcMemory> = readers.iter().map(|r| &r.memory).collect();
+                self.memory.merge_learning(&refs);
+            }
+            let base = &self.memory;
+            readers.par_iter_mut().for_each(|r| r.memory.copy_learning_from(base));
+            merge_time += t_merge.elapsed().as_secs_f64();
+
+            let n = workers as f32;
+            self.ema_entropy = readers.iter().map(|r| r.ema_entropy).sum::<f32>() / n;
+            self.ema_curiosity = readers.iter().map(|r| r.ema_curiosity).sum::<f32>() / n;
+            self.ema_friction = readers.iter().map(|r| r.ema_friction).sum::<f32>() / n;
+            self.ema_sync = readers.iter().map(|r| r.ema_sync).sum::<f32>() / n;
+            self.ema_accuracy = readers.iter().map(|r| r.ema_accuracy).sum::<f32>() / n;
+
+            if session_bytes >= next_telemetry {
+                next_telemetry = session_bytes + self.config.telemetry_interval as u64;
+                let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+                let probe = readers[0].generate(None, 60, true);
+                println!(
+                    "\n[{:>10} bytes (total {:>11}) | {:>6.0} B/s | fusión {:.0}% del tiempo] H_swarm: {:.3} | R_cur: {:.3} | L_fric: {:.3} | R_sync: {:.3} | Acierto: {:>4.1}%",
+                    session_bytes,
+                    self.memory.total_steps_trained,
+                    session_bytes as f64 / elapsed,
+                    100.0 * merge_time / elapsed,
+                    self.ema_entropy,
+                    self.ema_curiosity,
+                    self.ema_friction,
+                    self.ema_sync,
+                    self.ema_accuracy * 100.0
+                );
+                println!("  └─ CONTINÚA (lector 1): \"{}\"", visible(probe.as_bytes()));
+            }
+
+            if last_save.elapsed() >= self.config.checkpoint_every {
+                self.save_all(sources, session_bytes, start.elapsed())?;
+                last_save = Instant::now();
+            }
+        }
+
+        self.save_all(sources, session_bytes, start.elapsed())?;
+        let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+        println!("==========================================================================================");
+        println!(
+            "  Sesión terminada: {} bytes en {:.1} min ({:.0} B/s, fusión {:.0}% del tiempo) | Total aprendido: {} bytes",
+            session_bytes,
+            elapsed / 60.0,
+            session_bytes as f64 / elapsed,
+            100.0 * merge_time / elapsed,
+            self.memory.total_steps_trained
+        );
+        println!("==========================================================================================");
+        Ok(())
+    }
+
     fn save_all(
         &self,
         sources: &[WeightedSource],
@@ -872,6 +1031,23 @@ impl LogosTrainer {
         }
         Ok(())
     }
+}
+
+/// Position in the weighted round-robin over the datasets.
+#[derive(Default)]
+struct MixCursor {
+    source: usize,
+    taken: usize,
+}
+
+/// Next training sample of the mix: `weight` samples from each dataset in turn.
+fn next_mixed_sample(sources: &mut [WeightedSource], cursor: &mut MixCursor) -> Result<String> {
+    if cursor.taken >= sources[cursor.source].weight.max(1) {
+        cursor.source = (cursor.source + 1) % sources.len();
+        cursor.taken = 0;
+    }
+    cursor.taken += 1;
+    sources[cursor.source].source.next_training_sample()
 }
 
 /// Ablation configurations: name and the components switched off.

@@ -50,6 +50,9 @@ OPCIONES
   --telemetria <bytes>      Bytes entre informes de entrenamiento (por defecto 20000)
   --muestras <N>            Muestras por dataset al evaluar (por defecto 30)
   --semilla <N>             Semilla fija del enjambre caótico (resultados reproducibles)
+  --hilos <N>               Lectores en paralelo al entrenar (por defecto: núcleos físicos;
+                            1 = entrenamiento secuencial clásico)
+  --ronda <KB>              KB que lee cada lector antes de fusionar lo aprendido (por defecto 16)
   --mezcla <modo>           Cómo se combinan los componentes en un cerebro nuevo:
                             unica (por defecto: un vector de pesos aprendido en línea),
                             concepto (un vector por nodo conceptual) o fija (pesos originales)
@@ -83,6 +86,8 @@ struct Cli {
     telemetria: Option<usize>,
     muestras: Option<usize>,
     semilla: Option<u64>,
+    hilos: Option<usize>,
+    ronda_kb: Option<usize>,
     mezcla: Option<hdc_memory::MixerMode>,
     mezcla_lr: Option<f32>,
     largo: Option<usize>,
@@ -123,6 +128,8 @@ fn parse_cli() -> Result<Cli> {
             }
             "--muestras" => cli.muestras = Some(value(&mut i, a)?.parse().context("--muestras")?),
             "--semilla" => cli.semilla = Some(value(&mut i, a)?.parse().context("--semilla")?),
+            "--hilos" => cli.hilos = Some(value(&mut i, a)?.parse().context("--hilos")?),
+            "--ronda" => cli.ronda_kb = Some(value(&mut i, a)?.parse().context("--ronda")?),
             "--mezcla" => {
                 let v = value(&mut i, a)?;
                 cli.mezcla = Some(
@@ -308,7 +315,25 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
         max_bytes: cli.bytes,
         max_duration: cli.minutos.map(|m| Duration::from_secs_f64(m * 60.0)),
     };
-    t.train(&mut sources, limits, stop)
+    let workers = cli.hilos.unwrap_or_else(default_workers).max(1);
+    if workers == 1 {
+        return t.train(&mut sources, limits, stop);
+    }
+    let seed = cli.semilla.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1)
+    });
+    let round = cli.ronda_kb.unwrap_or(16).max(1) * 1024;
+    t.train_parallel(&mut sources, limits, stop, workers, round, seed)
+}
+
+/// Physical cores (logical processors / 2), at least 1.
+fn default_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).max(1))
+        .unwrap_or(1)
 }
 
 /// Speed benchmark: a fresh brain (fixed seed) reads real samples from the datasets.
@@ -507,6 +532,36 @@ mod tests {
         assert!(cat[b'm' as usize] > cat[b'g' as usize], "gato should lead to 'miau'");
         let dog = first_byte_potentials(&mut t, "dime: el perro");
         assert!(dog[b'g' as usize] > dog[b'm' as usize], "perro should lead to 'guau'");
+        Ok(())
+    }
+
+    /// Merging workers: count-like tables add up every worker's change; the gradient-learned
+    /// mixer averages them (summing made it diverge: 8.65 BPB at 2 MB with 8 readers).
+    #[test]
+    fn test_merge_sums_tables_and_averages_mixer() -> Result<()> {
+        // Three brains with 32 KB stack vectors: run on a large stack, like the real program.
+        std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(merge_check)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("merge_check panicked"))?
+    }
+
+    fn merge_check() -> Result<()> {
+        let mut base = HdcMemory::new(Device::Cpu)?;
+        let mut w1 = base.clone();
+        let mut w2 = base.clone();
+        w1.trigram_sketch[7] += 1.0;
+        w2.trigram_sketch[7] += 2.0;
+        w1.mix_sets[0][3] += 0.4;
+        w2.mix_sets[0][3] += 0.2;
+        w1.total_steps_trained += 10;
+        w2.total_steps_trained += 5;
+        let before_mix = base.mix_sets[0][3];
+        base.merge_learning(&[&w1, &w2]);
+        assert!((base.trigram_sketch[7] - 3.0).abs() < 1e-6);
+        assert!((base.mix_sets[0][3] - (before_mix + 0.3)).abs() < 1e-6);
+        assert_eq!(base.total_steps_trained, 15);
         Ok(())
     }
 

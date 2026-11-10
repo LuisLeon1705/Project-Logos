@@ -67,6 +67,8 @@ Medido con `evaluar --semilla 1` sobre cerebros de 2 MB (BPB total / en respuest
 3. Probar `BRIDGE_CONTEXT_BYTES` (2–4) midiendo con datos reservados.
 4. Las tablas hash colisionan con cientos de MB de datos: valorar más cubetas dentro del presupuesto de RAM.
 5. Lo que más pesa ahora (137 µs): las 10 cadenas (~36 µs), la lectura con los 64 nodos (~40 µs) y la proyección (~21 µs).
+6. Entrenamiento con varios lectores (`train_parallel`, `merge_learning`): las tablas de conteo suman deltas, la mezcla (aprendida por gradiente) y los prototipos promedian. Sumar la mezcla diverge (8.65 BPB, medido). Con 8 lectores y rondas de 16 KB: 2.327 BPB a 2 MB, igual que secuencial, a ~32 800 B/s.
+7. GPU: diseño en curso en otra rama (`docs/gpu-kernels.md`); un solo flujo no rinde en GPU por la dependencia byte a byte.
 
 ## 6. Prohibido reintroducir
 

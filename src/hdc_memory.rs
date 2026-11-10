@@ -1384,6 +1384,132 @@ impl HdcMemory {
     }
 }
 
+/// Multi-stream training support: several workers learn from different samples on their own
+/// copy of the memory, then their learning is merged back into one brain.
+impl HdcMemory {
+    /// Merges what `workers` learned since each of them was a copy of `self`.
+    /// - Additive tables (context sketches, bridge, projection, word counts): the sum of every
+    ///   worker's change, as if all their updates had happened here.
+    /// - Gradient-learned mixer, prototypes and running averages (mixer weights, concept nodes,
+    ///   context mean, inertial field, win frequencies, byte distribution): the mean change.
+    /// - Counters: the sum of the increments.
+    ///
+    /// Only learned parts are touched; per-stream state (histories, segment flags) is not.
+    pub fn merge_learning(&mut self, workers: &[&HdcMemory]) {
+        if workers.is_empty() {
+            return;
+        }
+        let n = workers.len() as f32;
+
+        macro_rules! sum_table {
+            ($field:ident, $lo:expr, $hi:expr) => {{
+                let others: Vec<&[f32]> = workers.iter().map(|w| w.$field.as_slice()).collect();
+                merge_slices(&mut self.$field, &others, 1.0, $lo, $hi);
+            }};
+        }
+        sum_table!(write_projection, -2.0, 2.0);
+        sum_table!(byte_transition_field, -4.0, 7.0);
+        sum_table!(trigram_sketch, -4.0, 9.5);
+        sum_table!(pentagram_sketch, -4.0, 11.0);
+        sum_table!(octagram_sketch, -4.0, 12.5);
+        sum_table!(dodeca_sketch, -4.0, 14.0);
+        sum_table!(vigesimal_sketch, -4.0, 16.0);
+        sum_table!(quadragesima_sketch, -4.0, 18.0);
+        sum_table!(semantic_bridge_sketch, -4.0, 20.0);
+        sum_table!(word_df, 0.0, f32::MAX);
+
+        let mean = 1.0 / n;
+        // The mixer is learned by gradient: every worker pushes from the same starting point in
+        // roughly the same direction, so summing would take an N-times larger step (measured:
+        // it diverged, 8.65 BPB). Its changes are averaged instead (model averaging).
+        for s in 0..self.mix_sets.len() {
+            let others: Vec<&[f32]> = workers.iter().map(|w| w.mix_sets[s].as_slice()).collect();
+            merge_slices(&mut self.mix_sets[s], &others, mean, -20.0, 20.0);
+        }
+
+        for c in 0..self.concept_nodes.len() {
+            let others: Vec<&[f32]> =
+                workers.iter().map(|w| w.concept_nodes[c].data.as_slice()).collect();
+            merge_slices(&mut self.concept_nodes[c].data, &others, mean, f32::MIN, f32::MAX);
+        }
+        for (n_out, node) in self.concept_norms.iter_mut().zip(self.concept_nodes.iter()) {
+            *n_out = node.norm();
+        }
+        let others: Vec<&[f32]> = workers.iter().map(|w| w.context_mean.data.as_slice()).collect();
+        merge_slices(&mut self.context_mean.data, &others, mean, f32::MIN, f32::MAX);
+        let others: Vec<&[f32]> =
+            workers.iter().map(|w| w.global_inertial_field.data.as_slice()).collect();
+        merge_slices(&mut self.global_inertial_field.data, &others, mean, f32::MIN, f32::MAX);
+        let others: Vec<&[f32]> = workers.iter().map(|w| w.concept_tension.as_slice()).collect();
+        merge_slices(&mut self.concept_tension, &others, mean, 0.0, 1.0);
+        let others: Vec<&[f32]> = workers.iter().map(|w| w.empirical_byte_dist.as_slice()).collect();
+        merge_slices(&mut self.empirical_byte_dist, &others, mean, 0.0, 1.0);
+
+        let base_samples = self.conversational_samples_seen;
+        let base_steps = self.total_steps_trained;
+        let base_ghosts = self.absorbed_ghost_states;
+        let base_wins = self.concept_wins;
+        for w in workers {
+            self.conversational_samples_seen += w.conversational_samples_seen - base_samples;
+            self.total_steps_trained = self
+                .total_steps_trained
+                .wrapping_add(w.total_steps_trained.wrapping_sub(base_steps));
+            self.absorbed_ghost_states = self
+                .absorbed_ghost_states
+                .wrapping_add(w.absorbed_ghost_states.wrapping_sub(base_ghosts));
+            for (k, wins) in self.concept_wins.iter_mut().enumerate() {
+                *wins += w.concept_wins[k] - base_wins[k];
+            }
+        }
+    }
+
+    /// Copies every learned part from `src`, keeping this memory's own stream state.
+    pub fn copy_learning_from(&mut self, src: &HdcMemory) {
+        self.write_projection.copy_from_slice(&src.write_projection);
+        self.byte_transition_field.copy_from_slice(&src.byte_transition_field);
+        self.trigram_sketch.copy_from_slice(&src.trigram_sketch);
+        self.pentagram_sketch.copy_from_slice(&src.pentagram_sketch);
+        self.octagram_sketch.copy_from_slice(&src.octagram_sketch);
+        self.dodeca_sketch.copy_from_slice(&src.dodeca_sketch);
+        self.vigesimal_sketch.copy_from_slice(&src.vigesimal_sketch);
+        self.quadragesima_sketch.copy_from_slice(&src.quadragesima_sketch);
+        self.semantic_bridge_sketch.copy_from_slice(&src.semantic_bridge_sketch);
+        self.word_df.copy_from_slice(&src.word_df);
+        self.mix_sets.clone_from(&src.mix_sets);
+        for (dst, s) in self.concept_nodes.iter_mut().zip(src.concept_nodes.iter()) {
+            dst.data.copy_from_slice(&s.data);
+        }
+        self.concept_norms = src.concept_norms;
+        self.concept_tension = src.concept_tension;
+        self.concept_wins = src.concept_wins;
+        self.context_mean.data.copy_from_slice(&src.context_mean.data);
+        self.global_inertial_field
+            .data
+            .copy_from_slice(&src.global_inertial_field.data);
+        self.empirical_byte_dist = src.empirical_byte_dist;
+        self.conversational_samples_seen = src.conversational_samples_seen;
+        self.total_steps_trained = src.total_steps_trained;
+        self.absorbed_ghost_states = src.absorbed_ghost_states;
+    }
+}
+
+/// `base[i] += scale * Σ_k (others[k][i] - base[i])`, clamped to `[lo, hi]`. Runs in parallel
+/// over chunks; the sum over workers is always in the same order, so results are deterministic.
+fn merge_slices(base: &mut [f32], others: &[&[f32]], scale: f32, lo: f32, hi: f32) {
+    const CHUNK: usize = 1 << 16;
+    base.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, chunk)| {
+        let off = ci * CHUNK;
+        for (j, b) in chunk.iter_mut().enumerate() {
+            let b0 = *b;
+            let mut delta = 0.0f32;
+            for o in others {
+                delta += o[off + j] - b0;
+            }
+            *b = (b0 + scale * delta).clamp(lo, hi);
+        }
+    });
+}
+
 /// Spanish and English grammatical function words and courtesy formulas. They carry no
 /// topic, so they are not used as bridge keys. Content words (verbs, nouns, ...) are kept
 /// and weighted by their learned rarity instead of being filtered by hand.
