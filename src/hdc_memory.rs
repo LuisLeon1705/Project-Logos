@@ -68,6 +68,24 @@ pub const CONV_HISTORY_LEN: usize = 48;
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"LOGOS_V3";
 
+/// Number of prediction components mixed into the byte potentials.
+pub const NUM_COMPONENTS: usize = 11;
+
+/// Names of the prediction components, in the order of [`ComponentScores::c`].
+pub const COMPONENT_NAMES: [&str; NUM_COMPONENTS] = [
+    "hdc", "1B", "2B", "4B", "7B", "12B", "24B", "48B", "puente", "sintaxis", "habituacion",
+];
+
+/// Hand-tuned mixing weights inherited from the original code (habituation is subtracted).
+pub const DEFAULT_MIX: [f32; NUM_COMPONENTS] =
+    [0.08, 0.16, 0.34, 0.55, 0.80, 1.15, 1.45, 1.75, 1.60, 1.0, -1.0];
+
+/// Per-component scores for each of the 256 candidate bytes.
+#[derive(Clone)]
+pub struct ComponentScores {
+    pub c: [[f32; BYTE_VOCAB]; NUM_COMPONENTS],
+}
+
 /// Initial value of the raw-prompt fallback hash (FNV-1a offset basis).
 const RAW_PROMPT_SEED: u64 = 0xCBF2_9CE4_8422_2325;
 
@@ -207,6 +225,8 @@ pub struct HdcMemory {
     pub conversational_samples_seen: f64,
     /// When false (chat / evaluation) reading a prompt does not update `word_df`.
     pub learning_enabled: bool,
+    /// Weights used to mix the prediction components into byte potentials.
+    pub mix_weights: [f32; NUM_COMPONENTS],
     /// Rolling 12-byte history buffer (`history[11]` is most recent `prev1`).
     pub history: [u8; HISTORY_LEN],
     /// Rolling 48-byte (384-bit) conversational history buffer.
@@ -294,6 +314,7 @@ impl HdcMemory {
             word_df: vec![0.0f32; WORD_DF_BUCKETS],
             conversational_samples_seen: 0.0,
             learning_enabled: true,
+            mix_weights: DEFAULT_MIX,
             history: [b' '; HISTORY_LEN],
             conv_history: [b' '; CONV_HISTORY_LEN],
             prev_conv_history: [b' '; CONV_HISTORY_LEN],
@@ -749,23 +770,22 @@ impl HdcMemory {
         hyp_ctx
     }
 
-    /// Projects an HDC state vector ($D = 8192$), persistent prompt hypervector anchor, and rolling
-    /// 384-bit (`48B`) + 192-bit (`24B`) + 96-bit (`12B`) histories into 256 byte-channel resonances
-    /// using **64-bit IEEE-754 (`f64`) accumulation** and the per-word conversational bridge.
-    pub fn project_state_open_ended(
+    /// Computes, for every candidate next byte, the score of each prediction component
+    /// (see [`COMPONENT_NAMES`]): the HDC state readout, the seven context horizons
+    /// (with their hierarchical gating), the per-word bridge, syntax balance and habituation.
+    pub fn component_scores(
         &self,
         state: &HyperVector,
         prompt_anchor: &HyperVector,
         history: &[u8; HISTORY_LEN],
-    ) -> [f32; BYTE_VOCAB] {
-        let mut potentials = [0.0f32; BYTE_VOCAB];
+    ) -> ComponentScores {
+        let mut c = [[0.0f32; BYTE_VOCAB]; NUM_COMPONENTS];
         let prev2 = history[HISTORY_LEN - 2];
         let prev1 = history[HISTORY_LEN - 1];
 
-        let penta_b = Self::pentagram_bucket(history);
         let bigram_offset = (prev1 as usize) * BYTE_VOCAB;
         let trigram_offset = Self::trigram_bucket(prev2, prev1) * BYTE_VOCAB;
-        let pentagram_offset = penta_b * BYTE_VOCAB;
+        let pentagram_offset = Self::pentagram_bucket(history) * BYTE_VOCAB;
         let octagram_offset = Self::octagram_bucket(history) * BYTE_VOCAB;
         let dodeca_offset = Self::dodeca_bucket(history) * BYTE_VOCAB;
         let vigesimal_offset = Self::vigesimal_bucket(&self.conv_history) * BYTE_VOCAB;
@@ -791,15 +811,15 @@ impl HdcMemory {
         let bracket_d = self.bracket_depth;
 
         for b in 0..BYTE_VOCAB {
-            let bigram_score = self.byte_transition_field[bigram_offset + b] as f64;
-            let trigram_score = self.trigram_sketch[trigram_offset + b] as f64;
-            let raw_pentagram = self.pentagram_sketch[pentagram_offset + b] as f64;
-            let raw_octagram = self.octagram_sketch[octagram_offset + b] as f64;
-            let raw_dodeca = self.dodeca_sketch[dodeca_offset + b] as f64;
-            let raw_vigesimal = self.vigesimal_sketch[vigesimal_offset + b] as f64;
-            let raw_quadragesima = self.quadragesima_sketch[quadragesima_offset + b] as f64;
+            let bigram_score = self.byte_transition_field[bigram_offset + b];
+            let trigram_score = self.trigram_sketch[trigram_offset + b];
+            let raw_pentagram = self.pentagram_sketch[pentagram_offset + b];
+            let raw_octagram = self.octagram_sketch[octagram_offset + b];
+            let raw_dodeca = self.dodeca_sketch[dodeca_offset + b];
+            let raw_vigesimal = self.vigesimal_sketch[vigesimal_offset + b];
+            let raw_quadragesima = self.quadragesima_sketch[quadragesima_offset + b];
 
-            // Hierarchical Multi-Scale Consensual Gating in 64-bit precision:
+            // Hierarchical consensual gating: a longer horizon only speaks when shorter ones agree.
             let gated_pentagram = if trigram_score > -0.15 && bigram_score > -0.40 {
                 raw_pentagram
             } else {
@@ -810,11 +830,7 @@ impl HdcMemory {
             } else {
                 0.0
             };
-            let gated_dodeca = if gated_octagram > 0.0 {
-                raw_dodeca
-            } else {
-                0.0
-            };
+            let gated_dodeca = if gated_octagram > 0.0 { raw_dodeca } else { 0.0 };
             let gated_vigesimal = if gated_dodeca > 0.0 || gated_pentagram > 0.25 {
                 raw_vigesimal
             } else {
@@ -849,31 +865,57 @@ impl HdcMemory {
             let hdc_score = (0.70 * dot_state + 0.30 * dot_prompt) / 32.0;
 
             let syntax_bias = match b as u8 {
-                b'}' if brace_d <= 0 => -1.5_f64,
-                b')' if paren_d <= 0 => -1.5_f64,
-                b']' if bracket_d <= 0 => -1.5_f64,
-                b'}' if brace_d > 0 && prev1 == b';' => 0.35_f64,
-                b')' if paren_d > 0 => 0.20_f64,
-                _ => 0.0_f64,
+                b'}' if brace_d <= 0 => -1.5,
+                b')' if paren_d <= 0 => -1.5,
+                b']' if bracket_d <= 0 => -1.5,
+                b'}' if brace_d > 0 && prev1 == b';' => 0.35,
+                b')' if paren_d > 0 => 0.20,
+                _ => 0.0,
             };
+            let habituation = (self.empirical_byte_dist[b] * 3.6).min(0.90);
 
-            let habituation_penalty = ((self.empirical_byte_dist[b] as f64) * 3.6).min(0.90);
-            let total_64 = 0.08 * hdc_score
-                + 0.16 * bigram_score
-                + 0.34 * trigram_score
-                + 0.55 * gated_pentagram
-                + 0.80 * gated_octagram
-                + 1.15 * gated_dodeca
-                + 1.45 * gated_vigesimal
-                + 1.75 * gated_quadragesima
-                + 1.60 * bridge_score
-                + syntax_bias
-                - habituation_penalty;
-
-            potentials[b] = total_64 as f32;
+            c[0][b] = hdc_score as f32;
+            c[1][b] = bigram_score;
+            c[2][b] = trigram_score;
+            c[3][b] = gated_pentagram;
+            c[4][b] = gated_octagram;
+            c[5][b] = gated_dodeca;
+            c[6][b] = gated_vigesimal;
+            c[7][b] = gated_quadragesima;
+            c[8][b] = bridge_score as f32;
+            c[9][b] = syntax_bias;
+            c[10][b] = habituation;
         }
+        ComponentScores { c }
+    }
 
+    /// Combines component scores with a weight vector into 256 byte potentials.
+    pub fn mix_components(
+        scores: &ComponentScores,
+        weights: &[f32; NUM_COMPONENTS],
+    ) -> [f32; BYTE_VOCAB] {
+        let mut potentials = [0.0f32; BYTE_VOCAB];
+        for (comp, &w) in scores.c.iter().zip(weights.iter()) {
+            if w == 0.0 {
+                continue;
+            }
+            for (p, &v) in potentials.iter_mut().zip(comp.iter()) {
+                *p += w * v;
+            }
+        }
         potentials
+    }
+
+    /// Projects the HDC state, prompt anchor and rolling histories into 256 byte potentials
+    /// using the current mixing weights (`mix_weights`).
+    pub fn project_state_open_ended(
+        &self,
+        state: &HyperVector,
+        prompt_anchor: &HyperVector,
+        history: &[u8; HISTORY_LEN],
+    ) -> [f32; BYTE_VOCAB] {
+        let scores = self.component_scores(state, prompt_anchor, history);
+        Self::mix_components(&scores, &self.mix_weights)
     }
 
     /// Projects an HDC state vector ($D = 8192$) and rolling 12-byte history into 256 byte-channel resonances.

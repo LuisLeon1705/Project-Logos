@@ -8,8 +8,9 @@
 
 use crate::chaos_engine::{ChaosEngine, NUM_CHAINS};
 use crate::datasets::{SampleSource, is_holdout};
-use crate::hdc_memory::{END_OF_SAMPLE, HDC_DIM, HISTORY_LEN, HdcMemory, NUM_CONCEPTS};
+use crate::hdc_memory::{BYTE_VOCAB, END_OF_SAMPLE, HDC_DIM, HISTORY_LEN, HdcMemory, NUM_CONCEPTS};
 use anyhow::Result;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
@@ -62,6 +63,17 @@ pub struct WeightedSource {
     pub weight: usize,
 }
 
+/// Accumulated wall time of each part of the mirror cycle (`logos medir`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepTiming {
+    pub steps: u64,
+    pub swarm: f64,
+    pub reread: f64,
+    pub read: f64,
+    pub plasticity: f64,
+    pub total: f64,
+}
+
 /// The Project-Logos Mirror-Cycle Trainer.
 pub struct LogosTrainer {
     pub config: TrainerConfig,
@@ -73,6 +85,8 @@ pub struct LogosTrainer {
     pub ema_friction: f32,
     pub ema_sync: f32,
     pub ema_accuracy: f32,
+    /// When `Some`, `step_mirror_cycle` accumulates per-phase timings.
+    pub timing: Option<StepTiming>,
 }
 
 /// Small piece of `HdcMemory` state that generation temporarily modifies.
@@ -94,6 +108,7 @@ impl LogosTrainer {
             ema_friction: 0.65,
             ema_sync: 0.20,
             ema_accuracy: 0.10,
+            timing: None,
         }
     }
 
@@ -140,6 +155,7 @@ impl LogosTrainer {
 
     /// Executes a single **Mirror Cycle (`Read <-> Write`)** step on incoming byte `target_byte`.
     pub fn step_mirror_cycle(&mut self, target_byte: u8) -> (u8, [u8; NUM_CHAINS]) {
+        let t_start = Instant::now();
         let pre_history = self.memory.history;
         let prev1 = self.memory.prev_byte;
         let pre_read_state = self.memory.active_context.clone();
@@ -147,14 +163,17 @@ impl LogosTrainer {
         // 1. SWARM COLLAPSE (WRITE / BABBLE): 10 Chaotic Chains interfere to emit a byte
         let collapse = self.chaos.step_and_collapse(prev1, &mut self.memory);
         let emitted_byte = collapse.emitted_byte;
+        let t_swarm = Instant::now();
 
         // 2. MIRROR RE-READ CHECK: What internal state would our emitted byte produce?
         let hypothetical_state = self.memory.probe_hypothetical_read(prev1, emitted_byte);
         let syntax_penalty = self.memory.syntactic_dissonance_penalty(emitted_byte);
+        let t_reread = Instant::now();
 
         // 3. ACTUAL READ PHASE: Perturb conceptual graph G with the real byte from the stream
         let (initial_surprise, compression_gain, _winning_concept) =
             self.memory.read_byte(target_byte);
+        let t_read = Instant::now();
 
         // 4. COMPUTE THE THREE VITAL DYNAMICS FORCES (Zero Backpropagation):
         let mirror_cosine = self
@@ -201,6 +220,7 @@ impl LogosTrainer {
             plastic_gain,
             friction_loss,
         );
+        let t_plastic = Instant::now();
 
         self.chaos
             .modulate_vital_forces(friction_loss, curiosity_reward, sync_reward);
@@ -211,6 +231,15 @@ impl LogosTrainer {
         self.ema_friction = 0.98 * self.ema_friction + 0.02 * friction_loss;
         self.ema_sync = 0.98 * self.ema_sync + 0.02 * sync_reward;
         self.ema_accuracy = 0.99 * self.ema_accuracy + 0.01 * hit;
+
+        if let Some(t) = self.timing.as_mut() {
+            t.steps += 1;
+            t.swarm += (t_swarm - t_start).as_secs_f64();
+            t.reread += (t_reread - t_swarm).as_secs_f64();
+            t.read += (t_read - t_reread).as_secs_f64();
+            t.plasticity += (t_plastic - t_read).as_secs_f64();
+            t.total += t_start.elapsed().as_secs_f64();
+        }
 
         (emitted_byte, collapse.chain_candidates)
     }
@@ -392,98 +421,217 @@ impl LogosTrainer {
 
     /// Measures next-byte prediction on samples that were never used for training
     /// (one in every `HOLDOUT_EVERY` of each dataset). Does not modify the saved checkpoint.
+    ///
+    /// Potentials become probabilities with a softmax whose temperature is fitted on one half of
+    /// the held-out samples (calibration) and reported on the other half, so the reported
+    /// bits per byte never see their own fitting data.
     pub fn evaluate(&mut self, sources: &mut [WeightedSource], samples_per_source: usize) -> Result<()> {
         self.memory.learning_enabled = false;
-        println!("==========================================================================================");
-        println!("  EVALUACIÓN con muestras reservadas (nunca vistas en entrenamiento)");
-        println!("  modelo    = byte que emite el enjambre de 10 cadenas (lo mismo que al entrenar)");
-        println!("  constante = predecir siempre el byte más frecuente (referencia mínima)");
-        println!("  respuestas con/sin puente = acierto en los bytes de 'R: ...' con y sin el puente");
-        println!("  por palabra (máximo de la proyección, sin caos), para ver si las palabras de la");
-        println!("  pregunta ayudan a predecir la respuesta.");
-        println!("==========================================================================================");
+        let n_cfg = ABLATIONS.len();
 
-        let mut grand = EvalCounts::default();
+        // Collect held-out samples: even ones calibrate the temperature, odd ones are reported.
+        let mut calib: Vec<Vec<String>> = Vec::new();
+        let mut report: Vec<Vec<String>> = Vec::new();
         for ws in sources.iter_mut() {
-            let mut counts = EvalCounts::default();
-            let mut taken = 0usize;
+            let (mut c, mut r) = (Vec::new(), Vec::new());
             let mut scanned = 0u64;
-            let scan_limit = (samples_per_source as u64 + 1) * crate::datasets::HOLDOUT_EVERY * 2;
-            while taken < samples_per_source && scanned < scan_limit {
+            let scan_limit = (2 * samples_per_source as u64 + 2) * crate::datasets::HOLDOUT_EVERY * 2;
+            while r.len() < samples_per_source && scanned < scan_limit {
                 let (ord, sample) = ws.source.next_sample()?;
                 scanned += 1;
                 if !is_holdout(ord) {
                     continue;
                 }
-                taken += 1;
-                self.evaluate_sample(&sample, &mut counts);
+                if c.len() <= r.len() {
+                    c.push(sample);
+                } else {
+                    r.push(sample);
+                }
             }
-            let answers = if counts.answer_bytes > 0 {
-                format!(
-                    " | respuestas: con puente {:>5.1}% / sin puente {:>5.1}%",
-                    counts.answer_pct(counts.answer_bridge_hits),
-                    counts.answer_pct(counts.answer_no_bridge_hits)
-                )
-            } else {
-                String::new()
-            };
+            calib.push(c);
+            report.push(r);
+        }
+
+        // 1. Calibration pass: store potentials of every configuration, then fit temperatures.
+        let mut stored: Vec<Vec<([f32; BYTE_VOCAB], u8)>> = vec![Vec::new(); n_cfg];
+        for samples in &calib {
+            let mut budget = CALIBRATION_BYTES_PER_SOURCE;
+            for sample in samples {
+                if budget == 0 {
+                    break;
+                }
+                self.walk_sample(sample, |_, pots, target, _| {
+                    if budget > 0 {
+                        for (k, p) in pots.iter().enumerate() {
+                            stored[k].push((*p, target));
+                        }
+                        budget -= 1;
+                    }
+                });
+            }
+        }
+        let temps: Vec<f64> = stored.par_iter().map(|data| fit_temperature(data)).collect();
+        let calib_bytes = stored[0].len();
+        drop(stored);
+
+        // 2. Report pass.
+        println!("==========================================================================================");
+        println!("  EVALUACIÓN con muestras reservadas (nunca entrenadas)");
+        println!("  BPB = bits por byte (menor es mejor; 8 = no sabe nada). Temperatura ajustada en otra");
+        println!("  mitad de las muestras reservadas ({} bytes). gzip -9 no ve el entrenamiento: es solo", calib_bytes);
+        println!("  una referencia mínima que el modelo debe superar con holgura.");
+        println!("==========================================================================================");
+        println!(
+            "  {:<18} {:>8} | {:>9} {:>9} | {:>8} {:>8} {:>9}",
+            "dataset", "bytes", "BPB", "BPB gzip", "argmax", "enjambre", "constante"
+        );
+        let mut grand = EvalAcc::new(n_cfg);
+        for (si, ws) in sources.iter().enumerate() {
+            let mut acc = EvalAcc::new(n_cfg);
+            let constant_byte = argmax(&self.memory.empirical_byte_dist);
+            for sample in &report[si] {
+                self.walk_sample(sample, |predicted, pots, target, in_answer| {
+                    acc.bytes += 1;
+                    acc.swarm_hits += (predicted == target) as u64;
+                    acc.constant_hits += (constant_byte == target) as u64;
+                    if in_answer {
+                        acc.answer_bytes += 1;
+                    }
+                    for (k, p) in pots.iter().enumerate() {
+                        let nll = nll_at(p, target, temps[k]);
+                        acc.nll[k] += nll;
+                        acc.argmax_hits[k] += (argmax(p) == target) as u64;
+                        if in_answer {
+                            acc.answer_nll[k] += nll;
+                        }
+                    }
+                });
+            }
+            let raw: String = report[si].concat();
+            acc.gzip_bits = gzip_bits(raw.as_bytes());
             println!(
-                "  {:<18} {:>4} muestras {:>8} bytes | modelo {:>5.1}% | constante {:>5.1}%{}",
+                "  {:<18} {:>8} | {:>9.3} {:>9.3} | {:>7.1}% {:>7.1}% {:>8.1}%",
                 ws.source.name,
-                taken,
-                counts.bytes,
-                counts.pct(counts.model_hits),
-                counts.pct(counts.constant_hits),
-                answers
+                acc.bytes,
+                acc.bpb(0),
+                acc.gzip_bits / acc.bytes.max(1) as f64,
+                acc.pct(acc.argmax_hits[0]),
+                acc.pct(acc.swarm_hits),
+                acc.pct(acc.constant_hits)
             );
-            grand.add(&counts);
+            grand.add(&acc);
         }
         println!("------------------------------------------------------------------------------------------");
         println!(
-            "  TOTAL {} bytes | modelo {:.1}% | constante {:.1}% | respuestas: con puente {:.1}% / sin puente {:.1}%",
+            "  {:<18} {:>8} | {:>9.3} {:>9.3} | {:>7.1}% {:>7.1}% {:>8.1}%",
+            "TOTAL",
             grand.bytes,
-            grand.pct(grand.model_hits),
-            grand.pct(grand.constant_hits),
-            grand.answer_pct(grand.answer_bridge_hits),
-            grand.answer_pct(grand.answer_no_bridge_hits)
+            grand.bpb(0),
+            grand.gzip_bits / grand.bytes.max(1) as f64,
+            grand.pct(grand.argmax_hits[0]),
+            grand.pct(grand.swarm_hits),
+            grand.pct(grand.constant_hits)
+        );
+
+        println!("\n  ABLACIÓN (mismo cerebro, se apaga un componente al predecir; BPB total y en respuestas)");
+        println!(
+            "  {:<14} {:>7} {:>9} {:>9} {:>10} {:>9}",
+            "config", "temp", "BPB", "Δ", "BPB resp.", "Δ resp."
+        );
+        for (k, (name, _)) in ABLATIONS.iter().enumerate() {
+            println!(
+                "  {:<14} {:>7.3} {:>9.3} {:>+9.3} {:>10.3} {:>+9.3}",
+                name,
+                temps[k],
+                grand.bpb(k),
+                grand.bpb(k) - grand.bpb(0),
+                grand.answer_bpb(k),
+                grand.answer_bpb(k) - grand.answer_bpb(0)
+            );
+        }
+        println!("  (Δ positivo = el componente apagado sí aportaba; Δ ≈ 0 = no aporta.)");
+        println!(
+            "  Nota: los nodos conceptuales no tienen camino directo a la salida; solo influyen a través\n  del campo inercial que alimenta el estado 'hdc'. 'sin hdc' cubre los dos."
         );
         Ok(())
     }
 
-    fn evaluate_sample(&mut self, sample: &str, counts: &mut EvalCounts) {
-        let constant_byte = argmax(&self.memory.empirical_byte_dist);
+    /// Reads one held-out sample byte by byte. Before each byte, `f` receives the swarm's
+    /// prediction, the potentials of every ablation configuration, the true byte, and whether
+    /// the byte belongs to an answer (`R: ...`).
+    fn walk_sample<F>(&mut self, sample: &str, mut f: F)
+    where
+        F: FnMut(u8, &[[f32; BYTE_VOCAB]], u8, bool),
+    {
         self.memory.reset_stream_state();
         self.memory.read_byte(END_OF_SAMPLE);
+        let mut pots = vec![[0.0f32; BYTE_VOCAB]; ABLATIONS.len()];
         for target in sample.bytes() {
             let prev = self.memory.prev_byte;
-            let prev2 = self.memory.prev2_byte;
             let in_answer = self.memory.in_response_segment;
-
-            if in_answer {
-                let with_bridge = argmax(&self.memory.project_state_to_byte_potentials(
-                    &self.memory.active_context,
-                    prev2,
-                    prev,
-                ));
-                // The bridge is only consulted inside an answer: hide that flag to switch it off.
-                self.memory.in_response_segment = false;
-                let without_bridge = argmax(&self.memory.project_state_to_byte_potentials(
-                    &self.memory.active_context,
-                    prev2,
-                    prev,
-                ));
-                self.memory.in_response_segment = true;
-                counts.answer_bytes += 1;
-                counts.answer_bridge_hits += (with_bridge == target) as u64;
-                counts.answer_no_bridge_hits += (without_bridge == target) as u64;
+            let scores = self.memory.component_scores(
+                &self.memory.active_context,
+                &self.memory.global_inertial_field,
+                &self.memory.history,
+            );
+            for (k, (_, off)) in ABLATIONS.iter().enumerate() {
+                let mut w = self.memory.mix_weights;
+                for &i in off.iter() {
+                    w[i] = 0.0;
+                }
+                pots[k] = HdcMemory::mix_components(&scores, &w);
             }
-
             let predicted = self.chaos.step_and_collapse(prev, &mut self.memory).emitted_byte;
-            counts.bytes += 1;
-            counts.model_hits += (predicted == target) as u64;
-            counts.constant_hits += (constant_byte == target) as u64;
+            f(predicted, &pots, target, in_answer);
             self.memory.read_byte(target);
         }
+    }
+
+    /// Times each phase of the mirror cycle on `data` (after `warmup` bytes) and prints a table.
+    pub fn benchmark(&mut self, data: &[u8], warmup: usize) {
+        for &b in data.iter().take(warmup) {
+            self.step_mirror_cycle(b);
+        }
+        self.timing = Some(StepTiming::default());
+        let wall = Instant::now();
+        for &b in data.iter().skip(warmup) {
+            self.step_mirror_cycle(b);
+        }
+        let wall = wall.elapsed().as_secs_f64();
+        let t = self.timing.take().unwrap_or_default();
+
+        // The projection runs inside the swarm; time it on its own for the breakdown.
+        let reps = 300usize;
+        let p0 = Instant::now();
+        for _ in 0..reps {
+            let p = self.memory.project_state_to_byte_potentials(
+                &self.memory.active_context,
+                self.memory.prev2_byte,
+                self.memory.prev_byte,
+            );
+            std::hint::black_box(p);
+        }
+        let proj = p0.elapsed().as_secs_f64() / reps as f64;
+
+        let n = t.steps.max(1) as f64;
+        let us = |x: f64| x / n * 1e6;
+        let other = t.total - t.swarm - t.reread - t.read - t.plasticity;
+        println!("==========================================================================================");
+        println!("  MEDICIÓN DE VELOCIDAD ({} bytes medidos tras {} de calentamiento)", t.steps, warmup);
+        println!("==========================================================================================");
+        println!("  lectura (read_byte)            {:>9.1} µs/byte", us(t.read));
+        println!("  enjambre de 10 cadenas         {:>9.1} µs/byte", us(t.swarm));
+        println!("    └─ de ello, la proyección    {:>9.1} µs/byte (medida aparte)", proj * 1e6);
+        println!("  re-lectura hipotética          {:>9.1} µs/byte", us(t.reread));
+        println!("  plasticidad                    {:>9.1} µs/byte", us(t.plasticity));
+        println!("  resto (fuerzas vitales, EMA)   {:>9.1} µs/byte", us(other));
+        println!("  ---------------------------------------------");
+        println!("  TOTAL                          {:>9.1} µs/byte", us(t.total));
+        println!(
+            "  Velocidad real                 {:>9.0} B/s  ({:.2} KB/s)",
+            t.steps as f64 / wall,
+            t.steps as f64 / wall / 1024.0
+        );
     }
 
     // -----------------------------------------------------------------------------------------
@@ -691,31 +839,116 @@ impl LogosTrainer {
     }
 }
 
-#[derive(Default)]
-struct EvalCounts {
+/// Ablation configurations: name and the components switched off.
+const ABLATIONS: [(&str, &[usize]); 5] = [
+    ("completo", &[]),
+    ("sin hdc", &[0]),
+    ("sin puente", &[8]),
+    ("sin 12-48B", &[5, 6, 7]),
+    ("solo 1-4B", &[0, 4, 5, 6, 7, 8]),
+];
+
+/// Bytes per dataset used to fit the softmax temperature.
+const CALIBRATION_BYTES_PER_SOURCE: usize = 3000;
+
+struct EvalAcc {
     bytes: u64,
-    model_hits: u64,
+    swarm_hits: u64,
     constant_hits: u64,
     answer_bytes: u64,
-    answer_bridge_hits: u64,
-    answer_no_bridge_hits: u64,
+    nll: Vec<f64>,
+    answer_nll: Vec<f64>,
+    argmax_hits: Vec<u64>,
+    gzip_bits: f64,
 }
 
-impl EvalCounts {
+impl EvalAcc {
+    fn new(n: usize) -> Self {
+        Self {
+            bytes: 0,
+            swarm_hits: 0,
+            constant_hits: 0,
+            answer_bytes: 0,
+            nll: vec![0.0; n],
+            answer_nll: vec![0.0; n],
+            argmax_hits: vec![0; n],
+            gzip_bits: 0.0,
+        }
+    }
     fn pct(&self, hits: u64) -> f64 {
         100.0 * hits as f64 / self.bytes.max(1) as f64
     }
-    fn answer_pct(&self, hits: u64) -> f64 {
-        100.0 * hits as f64 / self.answer_bytes.max(1) as f64
+    fn bpb(&self, k: usize) -> f64 {
+        self.nll[k] / std::f64::consts::LN_2 / self.bytes.max(1) as f64
     }
-    fn add(&mut self, o: &EvalCounts) {
+    fn answer_bpb(&self, k: usize) -> f64 {
+        self.answer_nll[k] / std::f64::consts::LN_2 / self.answer_bytes.max(1) as f64
+    }
+    fn add(&mut self, o: &EvalAcc) {
         self.bytes += o.bytes;
-        self.model_hits += o.model_hits;
+        self.swarm_hits += o.swarm_hits;
         self.constant_hits += o.constant_hits;
         self.answer_bytes += o.answer_bytes;
-        self.answer_bridge_hits += o.answer_bridge_hits;
-        self.answer_no_bridge_hits += o.answer_no_bridge_hits;
+        self.gzip_bits += o.gzip_bits;
+        for k in 0..self.nll.len() {
+            self.nll[k] += o.nll[k];
+            self.answer_nll[k] += o.answer_nll[k];
+            self.argmax_hits[k] += o.argmax_hits[k];
+        }
     }
+}
+
+/// Negative log-likelihood (nats) of `target` under softmax(potentials / temperature).
+fn nll_at(potentials: &[f32; BYTE_VOCAB], target: u8, temperature: f64) -> f64 {
+    let inv_t = 1.0 / temperature;
+    let max = potentials.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)) as f64;
+    let sum: f64 = potentials
+        .iter()
+        .map(|&v| ((v as f64 - max) * inv_t).exp())
+        .sum();
+    sum.ln() - (potentials[target as usize] as f64 - max) * inv_t
+}
+
+/// Temperature minimizing the mean NLL on calibration data (golden-section search on log T).
+fn fit_temperature(data: &[([f32; BYTE_VOCAB], u8)]) -> f64 {
+    if data.is_empty() {
+        return 1.0;
+    }
+    let loss = |log_t: f64| -> f64 {
+        let t = log_t.exp();
+        data.iter().map(|(p, y)| nll_at(p, *y, t)).sum::<f64>()
+    };
+    let (mut lo, mut hi) = ((0.01f64).ln(), (100.0f64).ln());
+    let g = (5.0f64.sqrt() - 1.0) / 2.0;
+    let mut x1 = hi - g * (hi - lo);
+    let mut x2 = lo + g * (hi - lo);
+    let (mut f1, mut f2) = (loss(x1), loss(x2));
+    for _ in 0..40 {
+        if f1 < f2 {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - g * (hi - lo);
+            f1 = loss(x1);
+        } else {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + g * (hi - lo);
+            f2 = loss(x2);
+        }
+    }
+    ((lo + hi) / 2.0).exp()
+}
+
+/// Size in bits of `data` compressed with gzip at maximum level.
+fn gzip_bits(data: &[u8]) -> f64 {
+    use flate2::{Compression, write::GzEncoder};
+    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+    if enc.write_all(data).is_err() {
+        return f64::NAN;
+    }
+    enc.finish().map(|v| v.len() as f64 * 8.0).unwrap_or(f64::NAN)
 }
 
 /// Index of the largest value (first one on ties).

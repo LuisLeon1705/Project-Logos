@@ -1558,6 +1558,7 @@ dependencies = [
  "candle-core",
  "crossbeam",
  "ctrlc",
+ "flate2",
  "hf-hub",
  "rayon",
  "serde",

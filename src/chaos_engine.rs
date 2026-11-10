@@ -247,6 +247,11 @@ impl ChaosEngine {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0x1337_C0DE_CAFE_BEEF_u128);
+        Self::with_seed(hw_entropy_ns)
+    }
+
+    /// Creates the engine from a fixed seed so that runs are reproducible (`--semilla`).
+    pub fn with_seed(hw_entropy_ns: u128) -> Self {
 
         let chains_vec: Vec<ChaoticChain> = (0..NUM_CHAINS)
             .map(|k| ChaoticChain::new(k, hw_entropy_ns))

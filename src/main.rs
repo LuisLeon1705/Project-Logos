@@ -28,7 +28,9 @@ PASOS TÍPICOS
 COMANDOS
   descargar                 Descarga los datasets activos de datasets.json
   entrenar                  Entrena con los datasets descargados
-  evaluar                   Mide la predicción de bytes en muestras reservadas (1 de cada 50)
+  evaluar                   Mide bits por byte y acierto en muestras reservadas (1 de cada 50),
+                            con ablación por componente y gzip como referencia
+  medir                     Mide la velocidad (µs por byte de cada fase) con un cerebro nuevo
   chat                      Conversación interactiva
   preguntar "texto"         Hace una sola pregunta
   continuar "texto"         Continúa un texto libre (cuento, código) sin formato pregunta/respuesta
@@ -47,6 +49,7 @@ OPCIONES
   --guardar-cada <min>      Minutos entre guardados automáticos (por defecto 10)
   --telemetria <bytes>      Bytes entre informes de entrenamiento (por defecto 20000)
   --muestras <N>            Muestras por dataset al evaluar (por defecto 30)
+  --semilla <N>             Semilla fija del enjambre caótico (resultados reproducibles)
   --largo <N>               Bytes máximos a generar con 'continuar' (por defecto 400)
   --detalles                En chat/preguntar muestra qué palabras reconoció
   --cerebro <ruta>          Archivo del cerebro (por defecto checkpoints/logos_brain.bin)
@@ -74,6 +77,7 @@ struct Cli {
     guardar_cada: Option<f64>,
     telemetria: Option<usize>,
     muestras: Option<usize>,
+    semilla: Option<u64>,
     largo: Option<usize>,
     detalles: bool,
     cerebro: Option<PathBuf>,
@@ -111,6 +115,7 @@ fn parse_cli() -> Result<Cli> {
                 cli.telemetria = Some(value(&mut i, a)?.parse().context("--telemetria")?)
             }
             "--muestras" => cli.muestras = Some(value(&mut i, a)?.parse().context("--muestras")?),
+            "--semilla" => cli.semilla = Some(value(&mut i, a)?.parse().context("--semilla")?),
             "--largo" => cli.largo = Some(value(&mut i, a)?.parse().context("--largo")?),
             "--detalles" => cli.detalles = true,
             "--cerebro" => cli.cerebro = Some(PathBuf::from(value(&mut i, a)?)),
@@ -223,7 +228,11 @@ fn open_sources(cli: &Cli) -> Result<Vec<WeightedSource>> {
 
 fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
     let memory = HdcMemory::new(select_compute_device())?;
-    Ok(LogosTrainer::new(trainer_config(cli), memory, ChaosEngine::new()))
+    let chaos = match cli.semilla {
+        Some(seed) => ChaosEngine::with_seed(seed as u128),
+        None => ChaosEngine::new(),
+    };
+    Ok(LogosTrainer::new(trainer_config(cli), memory, chaos))
 }
 
 /// Builds a trainer with the saved brain; fails with a clear message if there is none.
@@ -281,6 +290,31 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
         max_duration: cli.minutos.map(|m| Duration::from_secs_f64(m * 60.0)),
     };
     t.train(&mut sources, limits, stop)
+}
+
+/// Speed benchmark: a fresh brain (fixed seed) reads real samples from the datasets.
+fn cmd_medir(cli: &Cli) -> Result<()> {
+    let mut sources = open_sources(cli)?;
+    let warmup = 2_000usize;
+    let measured = cli.bytes.unwrap_or(5_000) as usize;
+    let mut data: Vec<u8> = Vec::with_capacity(warmup + measured);
+    'fill: loop {
+        for ws in sources.iter_mut() {
+            data.extend(ws.source.next_training_sample()?.bytes());
+            if data.len() >= warmup + measured {
+                break 'fill;
+            }
+        }
+    }
+    data.truncate(warmup + measured);
+    let mut seeded = Cli {
+        semilla: Some(cli.semilla.unwrap_or(1)),
+        ..Default::default()
+    };
+    seeded.cerebro = cli.cerebro.clone();
+    let mut t = new_trainer(&seeded)?;
+    t.benchmark(&data, warmup);
+    Ok(())
 }
 
 fn cmd_estado(cli: &Cli) -> Result<()> {
@@ -368,6 +402,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         "estado" => cmd_estado(&cli),
+        "medir" => cmd_medir(&cli),
         other => bail!("Comando desconocido: '{}'. Usa `logos ayuda`.", other),
     }
 }
