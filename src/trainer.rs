@@ -478,8 +478,8 @@ impl LogosTrainer {
         println!("==========================================================================================");
         println!("  EVALUACIÓN con muestras reservadas (nunca entrenadas)");
         println!("  BPB = bits por byte (menor es mejor; 8 = no sabe nada). Temperatura ajustada en otra");
-        println!("  mitad de las muestras reservadas ({} bytes). gzip -9 no ve el entrenamiento: es solo", calib_bytes);
-        println!("  una referencia mínima que el modelo debe superar con holgura.");
+        println!("  mitad de las muestras reservadas ({} bytes). 'gzip' = deflate -9 de cada muestra por", calib_bytes);
+        println!("  separado: no sabe nada del entrenamiento; el modelo debería superarlo con holgura.");
         println!("==========================================================================================");
         println!(
             "  {:<18} {:>8} | {:>9} {:>9} | {:>8} {:>8} {:>9}",
@@ -507,8 +507,8 @@ impl LogosTrainer {
                     }
                 });
             }
-            let raw: String = report[si].concat();
-            acc.gzip_bits = gzip_bits(raw.as_bytes());
+            // Each sample compressed on its own, as the model also reads each one from scratch.
+            acc.gzip_bits = report[si].iter().map(|smp| deflate_bits(smp.as_bytes())).sum();
             println!(
                 "  {:<18} {:>8} | {:>9.3} {:>9.3} | {:>7.1}% {:>7.1}% {:>8.1}%",
                 ws.source.name,
@@ -941,10 +941,10 @@ fn fit_temperature(data: &[([f32; BYTE_VOCAB], u8)]) -> f64 {
     ((lo + hi) / 2.0).exp()
 }
 
-/// Size in bits of `data` compressed with gzip at maximum level.
-fn gzip_bits(data: &[u8]) -> f64 {
-    use flate2::{Compression, write::GzEncoder};
-    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+/// Size in bits of `data` compressed with raw deflate (gzip without headers) at maximum level.
+fn deflate_bits(data: &[u8]) -> f64 {
+    use flate2::{Compression, write::DeflateEncoder};
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
     if enc.write_all(data).is_err() {
         return f64::NAN;
     }

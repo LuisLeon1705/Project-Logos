@@ -66,7 +66,14 @@ pub const HISTORY_LEN: usize = 12;
 /// Extended rolling conversational history window length (48 bytes / 384 bits).
 pub const CONV_HISTORY_LEN: usize = 48;
 
-const CHECKPOINT_MAGIC: &[u8; 8] = b"LOGOS_V3";
+const CHECKPOINT_MAGIC: &[u8; 8] = b"LOGOS_V4";
+
+/// Previous format: identical except that `write_projection` was stored at full width.
+const CHECKPOINT_MAGIC_V3: &[u8; 8] = b"LOGOS_V3";
+
+/// The byte readout only ever uses 1 of every 8 HDC dimensions of each byte's row
+/// (dimensions `(b & 7) + 8k`), so `write_projection` stores just those: 256 x 1024.
+pub const PROJ_DIM: usize = HDC_DIM / 8;
 
 /// Number of prediction components mixed into the byte potentials.
 pub const NUM_COMPONENTS: usize = 11;
@@ -130,28 +137,13 @@ impl HyperVector {
     /// L2 norm of the hypervector.
     #[inline]
     pub fn norm(&self) -> f32 {
-        let sum_sq: f32 = self.data.iter().map(|&v| v * v).sum();
-        sum_sq.sqrt().max(1e-8)
+        dot_f32(&self.data, &self.data).sqrt().max(1e-8)
     }
 
-    /// Fast SIMD-friendly dot product on 64-byte aligned hypervectors.
+    /// Dot product (16 independent accumulators so it vectorizes).
     #[inline]
     pub fn dot(&self, other: &Self) -> f32 {
-        let mut sum0 = 0.0f32;
-        let mut sum1 = 0.0f32;
-        let mut sum2 = 0.0f32;
-        let mut sum3 = 0.0f32;
-        let a = &self.data;
-        let b = &other.data;
-        let mut i = 0;
-        while i < HDC_DIM {
-            sum0 += a[i] * b[i];
-            sum1 += a[i + 1] * b[i + 1];
-            sum2 += a[i + 2] * b[i + 2];
-            sum3 += a[i + 3] * b[i + 3];
-            i += 4;
-        }
-        (sum0 + sum1) + (sum2 + sum3)
+        dot_f32(&self.data, &other.data)
     }
 
     /// Cosine similarity between two hypervectors in $\mathbb{R}^{8192}$.
@@ -175,11 +167,32 @@ impl HyperVector {
     /// Bundling / superposition ($+$) with explicit retention weights.
     #[inline]
     pub fn bundle_weighted(&mut self, incoming: &Self, keep_weight: f32, incoming_weight: f32) {
-        for i in 0..HDC_DIM {
-            let v = self.data[i] * keep_weight + incoming.data[i] * incoming_weight;
-            self.data[i] = v / (1.0 + v.abs() * 0.35).max(1.0);
+        for (s, &x) in self.data.iter_mut().zip(incoming.data.iter()) {
+            let v = *s * keep_weight + x * incoming_weight;
+            *s = v / (1.0 + v.abs() * 0.35).max(1.0);
         }
     }
+}
+
+/// Dot product of two equal-length slices with 16 independent accumulators, which lets the
+/// compiler use SIMD instead of one long serial chain of additions.
+#[inline]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    const LANES: usize = 16;
+    let mut acc = [0.0f32; LANES];
+    let ca = a.chunks_exact(LANES);
+    let cb = b.chunks_exact(LANES);
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for i in 0..LANES {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    let mut sum: f32 = acc.iter().sum();
+    for (x, y) in ra.iter().zip(rb) {
+        sum += x * y;
+    }
+    sum
 }
 
 /// Persistent Hyperdimensional Memory & Conceptual Graph $G$ obeying the **No-Drop Law**.
@@ -200,7 +213,10 @@ pub struct HdcMemory {
     pub concept_nodes: Vec<HyperVector>,
     /// Concept activation/utility trace.
     pub concept_tension: [f32; NUM_CONCEPTS],
-    /// Plastic Associative Projection Matrix ($256 \times 8192$ flattened).
+    /// Cached L2 norm of every concept node (only the node that changes is recomputed).
+    pub concept_norms: [f32; NUM_CONCEPTS],
+    /// Plastic associative projection: for byte `b`, entry `k` weighs HDC dimension
+    /// `(b & 7) + 8k` ($256 \times 1024$ flattened, see [`PROJ_DIM`]).
     pub write_projection: Vec<f32>,
     /// 1-byte transition field (`prev1 -> next_byte`, $256 \times 256$).
     pub byte_transition_field: Vec<f32>,
@@ -270,11 +286,10 @@ impl HdcMemory {
             .map(|b| HyperVector::deterministic_chaotic_basis(b as u8, 0x9E37_79B9_7F4A_7C15))
             .collect();
 
-        let mut write_projection = vec![0.0f32; BYTE_VOCAB * HDC_DIM];
+        let mut write_projection = vec![0.0f32; BYTE_VOCAB * PROJ_DIM];
         for b in 0..BYTE_VOCAB {
-            let row_offset = b * HDC_DIM;
-            for d in 0..HDC_DIM {
-                write_projection[row_offset + d] = basis_vec[b].data[d] * 0.015;
+            for k in 0..PROJ_DIM {
+                write_projection[b * PROJ_DIM + k] = basis_vec[b].data[(b & 7) + 8 * k] * 0.015;
             }
         }
 
@@ -300,6 +315,7 @@ impl HdcMemory {
             global_inertial_field: HyperVector::zeros(),
             active_context: HyperVector::zeros(),
             ngram_trace: HyperVector::zeros(),
+            concept_norms: std::array::from_fn(|i| concept_nodes[i].norm()),
             concept_nodes,
             concept_tension: [0.1f32; NUM_CONCEPTS],
             write_projection,
@@ -689,7 +705,7 @@ impl HdcMemory {
         let mut sum_sim = 0.0f32;
 
         for (i, node) in self.concept_nodes.iter().enumerate() {
-            let s = ctx_ref.dot(node) / (ctx_norm * node.norm());
+            let s = ctx_ref.dot(node) / (ctx_norm * self.concept_norms[i]);
             sum_sim += s.abs();
             if s > best_sim {
                 best_sim = s;
@@ -710,8 +726,10 @@ impl HdcMemory {
             adapt_rate,
         );
         self.concept_tension[best_idx] = 0.98 * self.concept_tension[best_idx] + 0.02;
+        self.concept_norms[best_idx] = self.concept_nodes[best_idx].norm();
 
-        let post_sim = self.active_context.cosine_similarity(&self.concept_nodes[best_idx]);
+        let post_sim = self.active_context.dot(&self.concept_nodes[best_idx])
+            / (ctx_norm * self.concept_norms[best_idx]);
         let delta_sim = (post_sim - best_sim).max(0.0);
         let cluster_separation = (post_sim - mean_sim).max(0.0);
         let compression_gain = (delta_sim * 8.0 + cluster_separation * 1.4).clamp(0.05, 1.0);
@@ -810,6 +828,13 @@ impl HdcMemory {
         let paren_d = self.paren_depth;
         let bracket_d = self.bracket_depth;
 
+        // HDC readout input 0.7*state + 0.3*anchor, split by phase (d & 7) so that every
+        // byte row is a contiguous dot product: phase[r][k] = input[r + 8k].
+        let mut phase = [[0.0f32; PROJ_DIM]; 8];
+        for (d, (&s, &a)) in state.data.iter().zip(prompt_anchor.data.iter()).enumerate() {
+            phase[d & 7][d >> 3] = 0.70 * s + 0.30 * a;
+        }
+
         for b in 0..BYTE_VOCAB {
             let bigram_score = self.byte_transition_field[bigram_offset + b];
             let trigram_score = self.trigram_sketch[trigram_offset + b];
@@ -852,17 +877,8 @@ impl HdcMemory {
                 })
                 .sum();
 
-            let row = &self.write_projection[b * HDC_DIM..(b + 1) * HDC_DIM];
-            let mut dot_state = 0.0f64;
-            let mut dot_prompt = 0.0f64;
-            let mut d = b & 7;
-            while d < HDC_DIM {
-                let w = row[d] as f64;
-                dot_state += w * (state.data[d] as f64);
-                dot_prompt += w * (prompt_anchor.data[d] as f64);
-                d += 8;
-            }
-            let hdc_score = (0.70 * dot_state + 0.30 * dot_prompt) / 32.0;
+            let row = &self.write_projection[b * PROJ_DIM..(b + 1) * PROJ_DIM];
+            let hdc_score = dot_f32(row, &phase[b & 7]) / 32.0;
 
             let syntax_bias = match b as u8 {
                 b'}' if brace_d <= 0 => -1.5,
@@ -874,7 +890,7 @@ impl HdcMemory {
             };
             let habituation = (self.empirical_byte_dist[b] * 3.6).min(0.90);
 
-            c[0][b] = hdc_score as f32;
+            c[0][b] = hdc_score;
             c[1][b] = bigram_score;
             c[2][b] = trigram_score;
             c[3][b] = gated_pentagram;
@@ -976,20 +992,21 @@ impl HdcMemory {
         let lr = (0.045 * plastic_gain * freq_norm).clamp(0.003, 0.16);
         let anti_lr = (0.035 * friction_loss).clamp(0.0, 0.12);
 
-        let target_row_start = (target_byte as usize) * HDC_DIM;
-        for d in 0..HDC_DIM {
-            let s = state.data[d];
-            self.write_projection[target_row_start + d] =
-                (self.write_projection[target_row_start + d] + lr * s * 0.14).clamp(-2.0, 2.0);
+        let t_phase = (target_byte as usize) & 7;
+        let target_row = &mut self.write_projection
+            [(target_byte as usize) * PROJ_DIM..(target_byte as usize + 1) * PROJ_DIM];
+        for (k, w) in target_row.iter_mut().enumerate() {
+            let s = state.data[t_phase + 8 * k];
+            *w = (*w + lr * s * 0.14).clamp(-2.0, 2.0);
         }
 
         if emitted_byte != target_byte {
-            let emitted_row_start = (emitted_byte as usize) * HDC_DIM;
-            for d in 0..HDC_DIM {
-                let s = state.data[d];
-                self.write_projection[emitted_row_start + d] =
-                    (self.write_projection[emitted_row_start + d] - anti_lr * s * 0.08)
-                        .clamp(-2.0, 2.0);
+            let e_phase = (emitted_byte as usize) & 7;
+            let emitted_row = &mut self.write_projection
+                [(emitted_byte as usize) * PROJ_DIM..(emitted_byte as usize + 1) * PROJ_DIM];
+            for (k, w) in emitted_row.iter_mut().enumerate() {
+                let s = state.data[e_phase + 8 * k];
+                *w = (*w - anti_lr * s * 0.08).clamp(-2.0, 2.0);
             }
             self.absorb_discarded_byte(emitted_byte, 0.002);
         }
@@ -1132,8 +1149,8 @@ impl HdcMemory {
         );
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if &magic != CHECKPOINT_MAGIC {
-            anyhow::bail!("{:?} no es un cerebro LOGOS_V3", path);
+        if &magic != CHECKPOINT_MAGIC && &magic != CHECKPOINT_MAGIC_V3 {
+            anyhow::bail!("{:?} no es un cerebro LOGOS_V3/V4", path);
         }
         let mut buf = [0u8; 8];
         r.read_exact(&mut buf)?;
@@ -1142,7 +1159,7 @@ impl HdcMemory {
         Ok((steps, u64::from_le_bytes(buf)))
     }
 
-    /// Loads a `LOGOS_V3` brain checkpoint. Older formats (`LOGOS_V2`) are rejected because they
+    /// Loads a `LOGOS_V4` (or `LOGOS_V3`, converted on the fly) brain checkpoint. Older formats (`LOGOS_V2`) are rejected because they
     /// contain the removed position-indexed tables; retrain with `logos entrenar --desde-cero`.
     pub fn load_checkpoint(&mut self, path: &Path) -> Result<()> {
         let file = File::open(path)
@@ -1157,7 +1174,8 @@ impl HdcMemory {
                 path
             );
         }
-        if &magic != CHECKPOINT_MAGIC {
+        let legacy_v3 = &magic == CHECKPOINT_MAGIC_V3;
+        if &magic != CHECKPOINT_MAGIC && !legacy_v3 {
             anyhow::bail!("Cabecera de checkpoint inválida en {:?}", path);
         }
 
@@ -1179,8 +1197,22 @@ impl HdcMemory {
             read_f32_slice(&mut r, &mut node.data)?;
         }
         read_f32_slice(&mut r, &mut self.concept_tension)?;
+        for (n, node) in self.concept_norms.iter_mut().zip(self.concept_nodes.iter()) {
+            *n = node.norm();
+        }
         read_f32_slice(&mut r, &mut self.empirical_byte_dist)?;
-        read_f32_slice(&mut r, &mut self.write_projection)?;
+        if legacy_v3 {
+            // V3 stored all 8192 dimensions per byte; keep only the ones the readout uses.
+            let mut full = vec![0.0f32; BYTE_VOCAB * HDC_DIM];
+            read_f32_slice(&mut r, &mut full)?;
+            for b in 0..BYTE_VOCAB {
+                for k in 0..PROJ_DIM {
+                    self.write_projection[b * PROJ_DIM + k] = full[b * HDC_DIM + (b & 7) + 8 * k];
+                }
+            }
+        } else {
+            read_f32_slice(&mut r, &mut self.write_projection)?;
+        }
         read_f32_slice(&mut r, &mut self.byte_transition_field)?;
         read_f32_slice(&mut r, &mut self.trigram_sketch)?;
         read_f32_slice(&mut r, &mut self.pentagram_sketch)?;
