@@ -1,0 +1,25 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.d
+
+# Project-Logos binary brain checkpoints (~489 MB) & runtime logs
+/checkpoints/*.bin
+/checkpoints/*.bin.tmp
+/checkpoints/*.log
+
+# Autonomous Compiler-in-the-Loop generated artifacts
+/generated_snake.rs
+/generated_snake.exe
+/generated_snake.pdb
+/generated_task.rs
+/generated_task.exe
+/generated_task.pdb
+/*.exe
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
