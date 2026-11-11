@@ -89,7 +89,7 @@ CICLO DE ESPEJO (src/trainer.rs)
 | [`src/main.rs`](src/main.rs) | Comandos en español y tests. |
 | [`src/datasets.rs`](src/datasets.rs) | Registro `datasets.json`, descarga con `hf-hub`, lectura en streaming y conversión al protocolo. |
 | [`src/trainer.rs`](src/trainer.rs) | Ciclo de espejo, entrenamiento con reanudación, evaluación y generación. |
-| [`src/hdc_memory.rs`](src/hdc_memory.rs) | Memoria HDC, tablas de contexto, puente por palabra, mezcla aprendida, checkpoint (`LOGOS_V4`; los V3 se convierten al cargar). |
+| [`src/hdc_memory.rs`](src/hdc_memory.rs) | Memoria HDC, tablas de conteo por contexto, puente por palabra, mezcla aprendida, checkpoint (`LOGOS_V5`). |
 | [`src/chaos_engine.rs`](src/chaos_engine.rs) | Las 10 cadenas caóticas y su colapso. |
 
 ### Puente conversacional por palabra
@@ -119,6 +119,8 @@ Velocidad (Ryzen 7 5800X): un lector hace **137 µs/byte (~7 300 B/s)**, frente 
 
 `entrenar` usa por defecto un lector por núcleo físico (8 en un 5800X). Cada uno tiene su copia del cerebro y lee muestras distintas. Cada 16 KB por lector (`--ronda`), lo aprendido se fusiona: las tablas de conteo suman los cambios de todos y los pesos de la mezcla se promedian. Con semilla fija el resultado no depende de qué hilo vaya más rápido.
 
+Cada dataset se recorre como mucho `max_vueltas` veces (en `datasets.json`, por defecto 2). Con `--bytes` o `--minutos`, esas vueltas se reparten a lo largo de toda la sesión para que la mezcla sea la misma de principio a fin.
+
 | 2 MB, semilla 1 | B/s | BPB total | BPB respuestas |
 | :--- | ---: | ---: | ---: |
 | 1 lector | ~7 300 | 2.328 | 2.528 |
@@ -127,13 +129,25 @@ Velocidad (Ryzen 7 5800X): un lector hace **137 µs/byte (~7 300 B/s)**, frente 
 
 16 lectores (hilos lógicos) va más lento que 8 (~15 000 B/s en 1 MB): comparten núcleo y caché.
 
+### Escala (semilla 1, 30 muestras reservadas por dataset)
+
+| Entrenado | BPB total | BPB respuestas |
+| :--- | ---: | ---: |
+| 235 MB, versión antigua (tablas con tope) | 3.523 | 3.775 |
+| 235 MB, tablas de conteo (antes de corregir la fusión) | 2.725 | 3.395 |
+| 2 MB, versión actual | 2.246 | 2.514 |
+| 20 MB, versión actual | **2.162** | **2.489** |
+| 235 MB, versión actual | 2.222 | 2.644 |
+
+A 235 MB los cuentos siguen mejorando (1.61 BPB), pero el chat y el código ya no: las tablas hash se llenan (ver `AGENTS.md`, hoja de ruta).
+
 ---
 
 ## Qué esperar (honestamente)
 
 - En el fondo es un **predictor de bytes por contexto** (n-gramas con hashing) más un estado hiperdimensional y un puente por palabra. **No razona ni entiende.** Con suficiente entrenamiento produce texto con la forma del idioma y fragmentos relacionados con las palabras de la pregunta.
-- A ~32 000 bytes/s (8 lectores), una pasada por los datasets de chat (~170 MB) lleva ~1.5 horas y por TinyStories completo (2.2 GB) ~20 horas. Entrena por sesiones: el progreso se conserva.
-- Las tablas hash tienen tamaño fijo y comparten cubetas entre contextos distintos. Cuanto más se entrena, más colisiones.
+- A ~25 000–35 000 bytes/s (8 lectores), 235 MB llevan de 2 a 2.5 horas y TinyStories completo (2.2 GB) ~20 horas. Entrena por sesiones: el progreso se conserva.
+- Las tablas hash tienen tamaño fijo y comparten cubetas entre contextos distintos. Cuanto más se entrena, más colisiones: hoy, pasados ~20 MB, el chat ya no mejora.
 - Usa `.\logos evaluar` para medir el progreso con datos no vistos en vez de fiarte de respuestas sueltas.
 - Con 2 MB entrenados las respuestas todavía son una mezcla de fragmentos e idiomas sin sentido. Que el BPB baje no significa que vaya a responder bien: significa que predice mejor el siguiente byte.
 - La cifra *Acierto* que muestra `entrenar` es sobre los mismos datos que está aprendiendo, así que sobreestima. La de `evaluar` es la que cuenta.

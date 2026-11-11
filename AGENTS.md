@@ -29,10 +29,10 @@ Cualquier modificación futura a **Project-Logos** **DEBE** respetar estrictamen
 
 ## 2. Mapa de la Memoria (`src/hdc_memory.rs`)
 
-El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V4`, ~415 MB; los `LOGOS_V3` se convierten al cargar) guarda:
+El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V5`, ~415 MB; los V2–V4 ya no se cargan) guarda:
 
 1. **Espacio hiperdimensional ($D = 8192$):** `byte_basis` (256 × 8192, SplitMix/logístico determinista), `global_inertial_field` (*No-Drop Law*), `active_context`, `ngram_trace`, `concept_nodes` (64 × 8192), `context_mean` y `write_projection` (256 × 1024: la lectura del byte `b` solo usa las dimensiones `(b & 7) + 8k`, así que solo se guardan esas).
-2. **Horizontes de contexto** (tablas hash → 256 bytes): `byte_transition_field` (1 B), `trigram_sketch` (2 B), `pentagram_sketch` (4 B), `octagram_sketch` (7 B), `dodeca_sketch` (12 B), `vigesimal_sketch` (24 B) y `quadragesima_sketch` (48 B).
+2. **Horizontes de contexto** (`CountTable`: fila hash → conteos de los 256 bytes siguientes + total de la fila; la puntuación es la log-probabilidad con prior 0.4): `byte_transition_field` (1 B), `trigram_sketch` (2 B, 8 192 filas), `pentagram_sketch` (4 B, 32 768), `octagram_sketch` (7 B, 32 768), `dodeca_sketch` (12 B, 65 536), `vigesimal_sketch` (24 B, 65 536) y `quadragesima_sketch` (48 B, 65 536). Una fila se divide a la mitad cuando su total pasa de `COUNT_LIMIT` = 65 536 (medido a 20 MB: 1024 → 2.245 BPB, 8192 → 2.182, 65 536 → 2.162). Las tablas antiguas tenían un tope por celda y se saturaban: con 235 MB la temperatura ajustada llegaba a 30.
 3. **Puente conversacional por palabra** (`semantic_bridge_sketch`, 2 bancos Count-Min de 65 536 × 256): fila = hash(palabra de la pregunta, últimos `BRIDGE_CONTEXT_BYTES` = 3 bytes de la respuesta). Al generar, cada palabra vota ponderada por su IDF aprendido (`word_df`, `conversational_samples_seen`). Las palabras sin frecuencia aprendida no votan. Si la pregunta solo tiene palabras gramaticales, se usa el hash de sus bytes crudos (nunca una constante compartida).
 4. **Componentes y mezcla:** `component_scores` calcula 11 puntuaciones por byte (`COMPONENT_NAMES`: hdc, 1B…48B, puente, sintaxis, habituación). `mix_sets` las combina; `MixerMode::Unica` (por defecto) aprende un vector, `Concepto` uno por nodo, `Fija` usa `DEFAULT_MIX` (los pesos originales).
 5. **Nodos conceptuales:** compiten sobre el contexto **centrado** (`active_context - context_mean`) con penalización por frecuencia de victoria (`CONCEPT_CONSCIENCE` = 3, DeSieno 1988). Sin eso, el nodo 0 ganaba el 100 % de las veces (medido) y los otros 63 nunca aprendían.
@@ -47,8 +47,9 @@ El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V4`, ~415 MB; los `L
 - Los datasets están en `datasets.json` (repo, archivo, formato, grupo, peso). [`src/datasets.rs`](src/datasets.rs) los descarga con `hf-hub` y los lee en streaming. Los errores de descarga se informan, no se tragan, y **no hay corpus de respaldo embebido**: sin datos, `entrenar` falla con un mensaje.
 - 1 de cada 50 muestras de cada dataset (`HOLDOUT_EVERY`) se reserva para `logos evaluar` y nunca se entrena.
 - `checkpoints/progreso.json` guarda cuántas muestras se consumieron de cada dataset para reanudar.
+- `max_vueltas` (por defecto 2) limita cuántas veces se recorre cada dataset. Con `--bytes` o `--minutos`, cada dataset reparte sus bytes permitidos a lo largo de toda la sesión (`MixCursor::ahead_of_pace`), así la mezcla es la misma del primer byte al último. Gastarlos al principio hacía que los datasets pequeños desaparecieran a mitad y el cerebro los olvidara.
 - CLI en español: `descargar`, `entrenar`, `evaluar`, `medir`, `chat`, `preguntar`, `continuar`, `estado`, `ayuda` (ver `src/main.rs`).
-- `checkpoints/referencia_2mb.bin`: cerebro de 2 MB (semilla 1, mezcla única) para comparar cambios con `logos evaluar --semilla 1 --muestras 30 --cerebro checkpoints/referencia_2mb.bin`.
+- `checkpoints/referencia_2mb.bin`: cerebro V5 de 2 MB (semilla 1, 8 lectores) para comparar cambios con `logos evaluar --semilla 1 --muestras 30 --cerebro checkpoints/referencia_2mb.bin`. Para cambios que afecten a la escala, comparar también a 20 MB (unos 12–15 min).
 
 ---
 
@@ -65,9 +66,11 @@ Medido con `evaluar --semilla 1` sobre cerebros de 2 MB (BPB total / en respuest
 1. Medir siempre con `logos evaluar` (BPB y ablación) antes y después de cada cambio; conservar solo lo que mejore.
 2. La mezcla por concepto podría ganar con mucho más entrenamiento (más ejemplos por vector); volver a medirla a 50–100 MB.
 3. Probar `BRIDGE_CONTEXT_BYTES` (2–4) midiendo con datos reservados.
-4. Las tablas hash colisionan con cientos de MB de datos: valorar más cubetas dentro del presupuesto de RAM.
+4. **Siguiente cuello de botella: capacidad de las tablas.** Cada fila guarda 256 floats (1 KB), así que los ~415 MB solo dan ~400 000 filas en total. A 235 MB, los datasets de chat y código ya no mejoran respecto a 20 MB (oasst1 2.47 → 2.52, humaneval 2.86 → 3.15) y solo mejoran los cuentos. Idea: filas dispersas (pocas parejas byte/conteo por cubeta, con verificación de hash) para tener decenas de veces más contextos en la misma RAM.
 5. Lo que más pesa ahora (137 µs): las 10 cadenas (~36 µs), la lectura con los 64 nodos (~40 µs) y la proyección (~21 µs).
-6. Entrenamiento con varios lectores (`train_parallel`, `merge_learning`): las tablas de conteo suman deltas, la mezcla (aprendida por gradiente) y los prototipos promedian. Sumar la mezcla diverge (8.65 BPB, medido). Con 8 lectores y rondas de 16 KB: 2.327 BPB a 2 MB, igual que secuencial, a ~32 800 B/s.
+6. Entrenamiento con varios lectores (`train_parallel`, `merge_learning`): las tablas de conteo suman deltas, la mezcla (aprendida por gradiente) y los prototipos promedian. Sumar la mezcla diverge (8.65 BPB, medido). Los lectores **no** dividen filas durante la ronda (`set_deferred_count_limit`): si varios dividían la misma fila, la suma de sus mitades negativas la dejaba en cero y se borraban los contextos más frecuentes. Se dividen una vez tras fusionar (`enforce_count_limits`). Corregirlo bajó el BPB a 20 MB de 2.437 a 2.246. Con 8 lectores y rondas de 16 KB: ~25 000–35 000 B/s según la carga de la máquina.
+
+**Curva de escala (semilla 1, 30 muestras, BPB total / respuestas):** 2 MB 2.246 / 2.514 (`referencia_2mb.bin`); 20 MB 2.162 / 2.489; 235 MB 2.222 / 2.644 (antes de las correcciones: 2.725 / 3.395; cerebro V4 antiguo: 3.523 / 3.775).
 7. GPU: diseño en curso en otra rama (`docs/gpu-kernels.md`); un solo flujo no rinde en GPU por la dependencia byte a byte.
 
 ## 6. Prohibido reintroducir
