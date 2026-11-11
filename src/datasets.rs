@@ -405,6 +405,10 @@ pub struct SampleSource {
     pub epochs: u64,
     /// Vueltas máximas para entrenar (0 = sin límite).
     pub max_epochs: u64,
+    /// Bytes de texto de una vuelta completa (exacto en JSON; tamaño del archivo en streaming).
+    pass_bytes: u64,
+    /// Bytes de entrenamiento entregados en esta sesión.
+    pub session_bytes: u64,
 }
 
 impl SampleSource {
@@ -420,6 +424,10 @@ impl SampleSource {
             }
             _ => SourceKind::Stream(None),
         };
+        let pass_bytes = match &kind {
+            SourceKind::Memory(v) => v.iter().map(|x| x.len() as u64).sum(),
+            SourceKind::Stream(_) => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        };
         Ok(Self {
             name: name.to_string(),
             path: path.to_path_buf(),
@@ -429,6 +437,8 @@ impl SampleSource {
             consumed: 0,
             epochs: 0,
             max_epochs: 0,
+            pass_bytes,
+            session_bytes: 0,
         })
     }
 
@@ -459,6 +469,21 @@ impl SampleSource {
         bail!("{:?} no contiene ninguna muestra válida", self.path)
     }
 
+    /// Bytes de entrenamiento que le quedan por dar en sus vueltas permitidas (sin las
+    /// muestras reservadas), o `None` si no tiene límite de vueltas.
+    pub fn remaining_training_bytes(&self) -> Option<u64> {
+        if self.max_epochs == 0 {
+            return None;
+        }
+        let done_in_pass = match self.known_len() {
+            Some(len) if len > 0 => self.ordinal as f64 / len as f64,
+            _ => 0.0,
+        };
+        let passes_left = (self.max_epochs as f64 - self.epochs as f64 - done_in_pass).max(0.0);
+        let train_share = 1.0 - 1.0 / HOLDOUT_EVERY as f64;
+        Some((passes_left * self.pass_bytes as f64 * train_share) as u64)
+    }
+
     /// `true` cuando ya se dieron todas las vueltas permitidas para entrenar.
     pub fn exhausted(&self) -> bool {
         self.max_epochs > 0 && self.epochs >= self.max_epochs
@@ -476,6 +501,7 @@ impl SampleSource {
                 return Ok(None);
             }
             if !is_holdout(ord) {
+                self.session_bytes += s.len() as u64;
                 return Ok(Some(s));
             }
         }

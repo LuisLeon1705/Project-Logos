@@ -565,6 +565,29 @@ mod tests {
         assert!((base.trigram_sketch.cells[7] - 3.0).abs() < 1e-6);
         assert!((base.mix_sets[0][3] - (before_mix + 0.3)).abs() < 1e-6);
         assert_eq!(base.total_steps_trained, 15);
+
+        // A row near the limit that grows in both readers must be halved once after the
+        // merge, not wiped (summing two halvings used to take it to zero).
+        let row = 3usize;
+        let start = hdc_memory::COUNT_LIMIT - 10.0;
+        base.byte_transition_field.cells[row * 256 + 65] = start;
+        base.byte_transition_field.totals[row] = start;
+        let mut r1 = base.clone();
+        let mut r2 = base.clone();
+        r1.set_deferred_count_limit(true);
+        r2.set_deferred_count_limit(true);
+        for _ in 0..20 {
+            r1.byte_transition_field.add(row, 65, 1.0);
+            r2.byte_transition_field.add(row, 66, 1.0);
+        }
+        base.merge_learning(&[&r1, &r2]);
+        base.enforce_count_limits();
+        let total = base.byte_transition_field.totals[row];
+        let a = base.byte_transition_field.cells[row * 256 + 65];
+        let b = base.byte_transition_field.cells[row * 256 + 66];
+        assert!(total <= hdc_memory::COUNT_LIMIT && total > hdc_memory::COUNT_LIMIT / 2.0 - 1.0);
+        assert!((a - (start + 20.0) / 2.0).abs() < 1e-3);
+        assert!((b - 10.0).abs() < 1e-3);
         Ok(())
     }
 

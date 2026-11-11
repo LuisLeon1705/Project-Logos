@@ -57,6 +57,22 @@ pub struct TrainLimits {
     pub max_duration: Option<Duration>,
 }
 
+impl TrainLimits {
+    /// Fraction of the session already done (bytes or time, whichever is further along), or 1
+    /// when the session has no limit.
+    fn progress(&self, bytes: u64, elapsed: Duration) -> f64 {
+        let mut p: Option<f64> = None;
+        if let Some(m) = self.max_bytes {
+            p = Some(bytes as f64 / m.max(1) as f64);
+        }
+        if let Some(d) = self.max_duration {
+            let t = elapsed.as_secs_f64() / d.as_secs_f64().max(1e-9);
+            p = Some(p.map_or(t, |x| x.max(t)));
+        }
+        p.unwrap_or(1.0).min(1.0)
+    }
+}
+
 /// One dataset in the training mix and how many samples it contributes per round.
 pub struct WeightedSource {
     pub source: SampleSource,
@@ -287,55 +303,56 @@ impl LogosTrainer {
                 .map(|n| format!("{} muestras", n))
                 .unwrap_or_else(|| "streaming".to_string());
             println!(
-                "  · {:<20} peso {} | {} | reanuda en la muestra {}",
-                ws.source.name, ws.weight, len, ws.source.consumed
+                "  · {:<20} peso {} | {} | reanuda en la muestra {}{}",
+                ws.source.name,
+                ws.weight,
+                len,
+                ws.source.consumed,
+                pass_budget_note(&ws.source)
             );
         }
         println!("==========================================================================================");
 
-        'outer: loop {
-            for si in 0..sources.len() {
-                for _ in 0..sources[si].weight.max(1) {
-                    if stop.load(Ordering::Relaxed) {
-                        println!("\n[Ctrl+C] Deteniendo y guardando...");
-                        break 'outer;
-                    }
-                    if limits.max_bytes.is_some_and(|m| session_bytes >= m)
-                        || limits.max_duration.is_some_and(|d| start.elapsed() >= d)
-                    {
-                        break 'outer;
-                    }
+        let mut cursor = MixCursor::new(sources);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                println!("
+[Ctrl+C] Deteniendo y guardando...");
+                break;
+            }
+            if limits.max_bytes.is_some_and(|m| session_bytes >= m)
+                || limits.max_duration.is_some_and(|d| start.elapsed() >= d)
+            {
+                break;
+            }
 
-                    let Some(sample) = sources[si].source.next_training_sample()? else {
-                        if sources.iter().all(|w| w.source.exhausted()) {
-                            println!("\n[Datos] Todos los datasets dieron sus vueltas permitidas (max_vueltas).");
-                            break 'outer;
-                        }
-                        break;
-                    };
-                    for byte in sample.bytes() {
-                        let (emitted, candidates) = self.step_mirror_cycle(byte);
-                        session_bytes += 1;
-                        push_window(&mut read_window, byte, self.config.window_len);
-                        push_window(&mut write_window, emitted, self.config.window_len);
+            let progress = limits.progress(session_bytes, start.elapsed());
+            let Some(sample) = next_mixed_sample(sources, &mut cursor, progress)? else {
+                println!("
+[Datos] Todos los datasets dieron sus vueltas permitidas (max_vueltas).");
+                break;
+            };
+            for byte in sample.bytes() {
+                let (emitted, candidates) = self.step_mirror_cycle(byte);
+                session_bytes += 1;
+                push_window(&mut read_window, byte, self.config.window_len);
+                push_window(&mut write_window, emitted, self.config.window_len);
 
-                        if session_bytes >= next_telemetry {
-                            next_telemetry += self.config.telemetry_interval as u64;
-                            self.print_telemetry(
-                                session_bytes,
-                                start.elapsed(),
-                                &read_window,
-                                &write_window,
-                                &candidates,
-                            );
-                        }
-                    }
-
-                    if last_save.elapsed() >= self.config.checkpoint_every {
-                        self.save_all(sources, session_bytes, start.elapsed())?;
-                        last_save = Instant::now();
-                    }
+                if session_bytes >= next_telemetry {
+                    next_telemetry += self.config.telemetry_interval as u64;
+                    self.print_telemetry(
+                        session_bytes,
+                        start.elapsed(),
+                        &read_window,
+                        &write_window,
+                        &candidates,
+                    );
                 }
+            }
+
+            if last_save.elapsed() >= self.config.checkpoint_every {
+                self.save_all(sources, session_bytes, start.elapsed())?;
+                last_save = Instant::now();
             }
         }
 
@@ -376,7 +393,9 @@ impl LogosTrainer {
         let mut readers: Vec<LogosTrainer> = (0..workers)
             .map(|k| {
                 let chaos = ChaosEngine::with_seed(seed as u128 + k as u128);
-                LogosTrainer::new(self.config.clone(), self.memory.clone(), chaos)
+                let mut memory = self.memory.clone();
+                memory.set_deferred_count_limit(true);
+                LogosTrainer::new(self.config.clone(), memory, chaos)
             })
             .collect();
 
@@ -392,8 +411,11 @@ impl LogosTrainer {
         );
         for ws in sources.iter() {
             println!(
-                "  · {:<20} peso {} | reanuda en la muestra {}",
-                ws.source.name, ws.weight, ws.source.consumed
+                "  · {:<20} peso {} | reanuda en la muestra {}{}",
+                ws.source.name,
+                ws.weight,
+                ws.source.consumed,
+                pass_budget_note(&ws.source)
             );
         }
         println!("==========================================================================================");
@@ -402,7 +424,7 @@ impl LogosTrainer {
         let mut last_save = Instant::now();
         let mut session_bytes: u64 = 0;
         let mut next_telemetry = self.config.telemetry_interval as u64;
-        let mut cursor = MixCursor::default();
+        let mut cursor = MixCursor::new(sources);
         let mut merge_time = 0.0f64;
 
         loop {
@@ -421,13 +443,16 @@ impl LogosTrainer {
 
             // 1. Hand out this round's samples, following the dataset weights.
             let mut batches: Vec<Vec<String>> = vec![Vec::new(); workers];
+            let mut handed_out = session_bytes;
             for batch in batches.iter_mut() {
                 let mut bytes = 0usize;
                 while bytes < budget {
-                    let Some(sample) = next_mixed_sample(sources, &mut cursor)? else {
+                    let progress = limits.progress(handed_out, start.elapsed());
+                    let Some(sample) = next_mixed_sample(sources, &mut cursor, progress)? else {
                         break;
                     };
                     bytes += sample.len();
+                    handed_out += sample.len() as u64;
                     batch.push(sample);
                 }
             }
@@ -472,6 +497,7 @@ impl LogosTrainer {
                 let refs: Vec<&HdcMemory> = readers.iter().map(|r| &r.memory).collect();
                 self.memory.merge_learning(&refs);
             }
+            self.memory.enforce_count_limits();
             let base = &self.memory;
             readers.par_iter_mut().for_each(|r| r.memory.copy_learning_from(base));
             merge_time += t_merge.elapsed().as_secs_f64();
@@ -1064,29 +1090,70 @@ impl LogosTrainer {
     }
 }
 
-/// Position in the weighted round-robin over the datasets.
-#[derive(Default)]
+/// Position in the weighted round-robin over the datasets, and how many bytes each dataset
+/// may still give in this session (`None` = no pass limit).
 struct MixCursor {
     source: usize,
     taken: usize,
+    budgets: Vec<Option<u64>>,
+}
+
+impl MixCursor {
+    fn new(sources: &[WeightedSource]) -> Self {
+        Self {
+            source: 0,
+            taken: 0,
+            budgets: sources
+                .iter()
+                .map(|w| w.source.remaining_training_bytes())
+                .collect(),
+        }
+    }
+
+    /// `true` when dataset `i` already gave more than its share of the session so far.
+    /// Spreading each dataset's allowed passes over the whole session keeps the mix the same
+    /// from the first byte to the last; spending them early made small datasets disappear
+    /// halfway, and the brain forgot them (measured: rust-explicado 2.8 -> 5.2 BPB).
+    fn ahead_of_pace(&self, i: usize, source: &SampleSource, progress: f64) -> bool {
+        let Some(budget) = self.budgets[i] else {
+            return false;
+        };
+        let slack = (budget as f64 * 0.01).max(64.0 * 1024.0);
+        source.session_bytes as f64 > progress * budget as f64 + slack
+    }
+}
+
+/// " | quedan X MB repartidos en la sesión" for datasets with a pass limit.
+fn pass_budget_note(source: &SampleSource) -> String {
+    match source.remaining_training_bytes() {
+        Some(b) => format!(" | quedan {:.1} MB, repartidos en la sesión", b as f64 / 1e6),
+        None => String::new(),
+    }
 }
 
 /// Next training sample of the mix: `weight` samples from each dataset in turn, skipping
-/// datasets that already used up their passes. `None` when every dataset is used up.
+/// datasets that used up their passes or are ahead of their pace. If every dataset is ahead
+/// of its pace, the pace is ignored for this sample. `None` when every dataset is used up.
 fn next_mixed_sample(
     sources: &mut [WeightedSource],
     cursor: &mut MixCursor,
+    progress: f64,
 ) -> Result<Option<String>> {
-    for _ in 0..=sources.len() {
-        if cursor.taken >= sources[cursor.source].weight.max(1)
-            || sources[cursor.source].source.exhausted()
-        {
-            cursor.source = (cursor.source + 1) % sources.len();
+    let n = sources.len();
+    for paced in [true, false] {
+        for _ in 0..2 * n + 2 {
+            let i = cursor.source;
+            let usable = cursor.taken < sources[i].weight.max(1)
+                && !sources[i].source.exhausted()
+                && !(paced && cursor.ahead_of_pace(i, &sources[i].source, progress));
+            if usable {
+                if let Some(sample) = sources[i].source.next_training_sample()? {
+                    cursor.taken += 1;
+                    return Ok(Some(sample));
+                }
+            }
+            cursor.source = (i + 1) % n;
             cursor.taken = 0;
-        }
-        if let Some(sample) = sources[cursor.source].source.next_training_sample()? {
-            cursor.taken += 1;
-            return Ok(Some(sample));
         }
     }
     Ok(None)

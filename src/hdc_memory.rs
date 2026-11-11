@@ -68,9 +68,11 @@ pub const CONV_HISTORY_LEN: usize = 48;
 
 const CHECKPOINT_MAGIC: &[u8; 8] = b"LOGOS_V5";
 
-/// A row of a count table is halved when its total exceeds this, so recent data keeps a say
-/// and no cell ever saturates (the old capped tables did: measured on a 235 MB brain).
-pub const COUNT_LIMIT: f32 = 1024.0;
+/// A row of a count table is halved when its total exceeds this, so no cell ever saturates
+/// (the old capped tables did: measured on a 235 MB brain). Measured at 20 MB with a mix that
+/// stays the same all session: 1024 -> 2.245 BPB, 8192 -> 2.182, 65536 -> 2.162. A high limit
+/// forgets less; f32 still adds the smallest plasticity step (0.1) exactly enough at 65536.
+pub const COUNT_LIMIT: f32 = 65536.0;
 
 /// Additive prior of the count tables: an empty row predicts every byte with 1/256.
 pub const COUNT_PRIOR: f32 = 0.4;
@@ -233,6 +235,10 @@ impl HyperVector {
 pub struct CountTable {
     pub cells: Vec<f32>,
     pub totals: Vec<f32>,
+    /// Total above which [`CountTable::add`] halves a row: [`COUNT_LIMIT`], or infinity while
+    /// a parallel reader learns (halving there would break the merge; see
+    /// [`HdcMemory::set_deferred_count_limit`]). Not saved.
+    pub limit: f32,
 }
 
 impl CountTable {
@@ -240,6 +246,7 @@ impl CountTable {
         Self {
             cells: vec![0.0; rows * BYTE_VOCAB],
             totals: vec![0.0; rows],
+            limit: COUNT_LIMIT,
         }
     }
 
@@ -249,12 +256,32 @@ impl CountTable {
         let cells = &mut self.cells[row * BYTE_VOCAB..(row + 1) * BYTE_VOCAB];
         cells[byte as usize] += amount;
         self.totals[row] += amount;
-        if self.totals[row] > COUNT_LIMIT {
+        if self.totals[row] > self.limit {
             for c in cells.iter_mut() {
                 *c *= 0.5;
             }
             self.totals[row] *= 0.5;
         }
+    }
+
+    /// Halves every row whose total is above [`COUNT_LIMIT`] until it fits.
+    pub fn enforce_limit(&mut self) {
+        self.cells
+            .par_chunks_mut(BYTE_VOCAB)
+            .zip(self.totals.par_iter_mut())
+            .for_each(|(cells, total)| {
+                if *total <= COUNT_LIMIT {
+                    return;
+                }
+                let mut scale = 1.0f32;
+                while *total * scale > COUNT_LIMIT {
+                    scale *= 0.5;
+                }
+                for c in cells.iter_mut() {
+                    *c *= scale;
+                }
+                *total *= scale;
+            });
     }
 
     /// Removes up to `amount` from `byte` in `row` (never below zero).
@@ -1482,6 +1509,38 @@ impl HdcMemory {
     }
 
     /// Copies every learned part from `src`, keeping this memory's own stream state.
+    fn count_tables_mut(&mut self) -> [&mut CountTable; 8] {
+        [
+            &mut self.byte_transition_field,
+            &mut self.trigram_sketch,
+            &mut self.pentagram_sketch,
+            &mut self.octagram_sketch,
+            &mut self.dodeca_sketch,
+            &mut self.vigesimal_sketch,
+            &mut self.quadragesima_sketch,
+            &mut self.semantic_bridge_sketch,
+        ]
+    }
+
+    /// Parallel readers must not halve rows on their own: the merge sums each reader's change,
+    /// and a row halved by several readers in the same round would add up to several negative
+    /// halves and be wiped to zero (that happened to the most frequent contexts). With
+    /// `deferred`, rows only grow during a round and [`HdcMemory::enforce_count_limits`] halves
+    /// them once, after the merge.
+    pub fn set_deferred_count_limit(&mut self, deferred: bool) {
+        let limit = if deferred { f32::INFINITY } else { COUNT_LIMIT };
+        for t in self.count_tables_mut() {
+            t.limit = limit;
+        }
+    }
+
+    /// Halves every count-table row above [`COUNT_LIMIT`] (after a parallel merge).
+    pub fn enforce_count_limits(&mut self) {
+        for t in self.count_tables_mut() {
+            t.enforce_limit();
+        }
+    }
+
     pub fn copy_learning_from(&mut self, src: &HdcMemory) {
         self.write_projection.copy_from_slice(&src.write_projection);
         self.byte_transition_field.cells.copy_from_slice(&src.byte_transition_field.cells);
