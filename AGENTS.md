@@ -29,7 +29,7 @@ Cualquier modificación futura a **Project-Logos** **DEBE** respetar estrictamen
 
 ## 2. Mapa de la Memoria (`src/hdc_memory.rs`)
 
-El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~4.3 GB; los V2–V5 se rechazan) guarda:
+El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~4.1 GB; los V2–V5 se rechazan) guarda:
 
 1. **Espacio hiperdimensional ($D = 8192$):** `byte_basis` (256 × 8192, SplitMix/logístico determinista), `global_inertial_field` (*No-Drop Law*), `active_context`, `ngram_trace`, `concept_nodes` (64 × 8192), `context_mean` y `write_projection` (256 × 1024: la lectura del byte `b` solo usa las dimensiones `(b & 7) + 8k`, así que solo se guardan esas).
 2. **Tablas de contexto** ([`src/context_tables.rs`](src/context_tables.rs), `HdcMemory::tables: Arc<ContextTables>`):

@@ -194,7 +194,7 @@ Detalle de V6 a 20 MB por dataset: alpaca-es 1.415 · alpaca-gpt4-es 1.517 · oa
 
 ## 13. El checkpoint
 
-`checkpoints\logos_brain.bin`, formato `LOGOS_V6`, ~4.3 GB. Guarda:
+`checkpoints\logos_brain.bin`, formato `LOGOS_V6`, ~4.1 GB. Guarda:
 
 - los contadores (bytes entrenados, estados absorbidos);
 - el estado hiperdimensional y los 64 nodos;

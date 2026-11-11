@@ -63,5 +63,5 @@ Se configuran en [`datasets.json`](datasets.json); para añadir uno basta con co
 
 - Rust ≥ 1.85 (edición 2024).
 - **~4.5 GB de RAM** para entrenar o conversar (las tablas ocupan 4 GB).
-- Disco: ~2.4 GB para los datasets, más **~8.6 GB** para el cerebro (4.3 GB, más otro tanto temporal al guardar).
+- Disco: ~2.4 GB para los datasets, más **~8.3 GB** para el cerebro (4.1 GB, más otro tanto temporal al guardar).
 - GPU opcional: `cargo build --release --features cuda` (solo se usa para la métrica de resonancia).

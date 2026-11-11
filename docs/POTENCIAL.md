@@ -74,7 +74,7 @@ Comparado con un LLM pequeño entrenado con los mismos datos, Logos predice peor
 10. **TinyStories pesa mucho.** Con 2.2 GB, es casi todo lo que queda cuando los datasets pequeños terminan sus vueltas. Si se entrena mucho más de 235 MB, el modelo se irá pareciendo cada vez más a un generador de cuentos en inglés. Se ajusta con `peso` y `max_vueltas` en `datasets.json`.
 11. **Lento para datasets grandes.** A ~30 000 B/s, TinyStories completo tardaría ~20 horas. El enjambre de 10 cadenas y los 64 nodos se llevan el 90 % del tiempo y aportan poco a la predicción.
 12. **Los lectores no ven sus propios cambios en la ronda.** Durante sus 16 KB cada lector predice con las tablas del principio de la ronda. Se esperaba un efecto pequeño; no se midió por separado.
-13. **Checkpoints grandes.** 4.3 GB cada 10 minutos, más otros 4.3 GB temporales al guardar. En un disco lento, guardar tarda varios segundos.
+13. **Checkpoints grandes.** 4.1 GB cada 10 minutos, más otros 4.1 GB temporales al guardar. En un disco lento, guardar tarda varios segundos.
 14. **Cerebros incompatibles entre versiones.** Cada cambio de formato de las tablas (V4 → V5 → V6) obliga a entrenar desde cero.
 
 ### En la medición
