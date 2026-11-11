@@ -7,6 +7,7 @@
 //! no canned answers, templates, or intent classifiers anywhere in this module.
 
 use crate::chaos_engine::{ChaosEngine, NUM_CHAINS};
+use crate::context_tables::{ContextTables, TableLog};
 use crate::datasets::{SampleSource, is_holdout};
 use crate::hdc_memory::{BYTE_VOCAB, END_OF_SAMPLE, HDC_DIM, HISTORY_LEN, HdcMemory, NUM_CONCEPTS};
 use anyhow::Result;
@@ -182,7 +183,7 @@ impl LogosTrainer {
             &self.memory.global_inertial_field,
             &self.memory.history,
         );
-        let potentials = HdcMemory::mix_components(&scores, &self.memory.active_mix());
+        let potentials = HdcMemory::mix_components(&scores, &self.memory.active_mix(&scores));
         let collapse = self
             .chaos
             .collapse_from_potentials(prev1, potentials, &mut self.memory);
@@ -394,10 +395,14 @@ impl LogosTrainer {
             .map(|k| {
                 let chaos = ChaosEngine::with_seed(seed as u128 + k as u128);
                 let mut memory = self.memory.clone();
-                memory.set_deferred_count_limit(true);
+                // Readers share the context tables (read-only during a round) and write their
+                // changes to a log that is applied after the round.
+                memory.table_log = Some(TableLog::default());
                 LogosTrainer::new(self.config.clone(), memory, chaos)
             })
             .collect();
+        // Small stand-in the readers hold while the merge needs the real tables to itself.
+        let placeholder = Arc::new(ContextTables::new(1 << 16));
 
         println!("==========================================================================================");
         println!(
@@ -491,13 +496,27 @@ impl LogosTrainer {
             });
             session_bytes += processed.iter().sum::<u64>();
 
-            // 3. Merge what they learned and give everyone the merged brain.
+            // 3. Merge what they learned and give everyone the merged brain. The table logs
+            //    are applied in reader order, so the result does not depend on thread timing.
             let t_merge = Instant::now();
             {
+                let mut logs: Vec<TableLog> = Vec::with_capacity(workers);
+                for r in readers.iter_mut() {
+                    logs.push(r.memory.table_log.take().unwrap_or_default());
+                    r.memory.tables = Arc::clone(&placeholder);
+                }
+                let log_refs: Vec<&TableLog> = logs.iter().collect();
+                Arc::get_mut(&mut self.memory.tables)
+                    .expect("las tablas siguen compartidas al fusionar")
+                    .apply_logs(&log_refs);
                 let refs: Vec<&HdcMemory> = readers.iter().map(|r| &r.memory).collect();
                 self.memory.merge_learning(&refs);
+                for (r, mut log) in readers.iter_mut().zip(logs) {
+                    log.clear();
+                    r.memory.table_log = Some(log);
+                    r.memory.tables = Arc::clone(&self.memory.tables);
+                }
             }
-            self.memory.enforce_count_limits();
             let base = &self.memory;
             readers.par_iter_mut().for_each(|r| r.memory.copy_learning_from(base));
             merge_time += t_merge.elapsed().as_secs_f64();
@@ -793,6 +812,16 @@ impl LogosTrainer {
             wins.len(),
             entropy.exp()
         );
+        let occ: Vec<String> = self
+            .memory
+            .tables
+            .occupancy()
+            .iter()
+            .map(|(name, used, total, _, _)| {
+                format!("{} {:.1}% de {:.1} M", name, 100.0 * *used as f64 / *total as f64, *total as f64 / 1e6)
+            })
+            .collect();
+        println!("  Ocupación de las tablas dispersas: {}", occ.join(" | "));
         println!(
             "  Nota: los nodos conceptuales no tienen camino directo a la salida; solo influyen a través\n  del campo inercial que alimenta el estado 'hdc'. 'sin hdc' cubre los dos."
         );
@@ -818,7 +847,7 @@ impl LogosTrainer {
                 &self.memory.history,
             );
             for (k, (_, off)) in ABLATIONS.iter().enumerate() {
-                let mut w = self.memory.active_mix();
+                let mut w = self.memory.active_mix(&scores);
                 for &i in off.iter() {
                     w[i] = 0.0;
                 }
@@ -938,7 +967,8 @@ impl LogosTrainer {
             let potentials =
                 self.memory
                     .project_state_open_ended(&probe_state, &prompt_anchor, &probe_history);
-            let dodeca_bucket = HdcMemory::dodeca_bucket(&probe_history);
+            let dodeca_bucket =
+                crate::context_tables::context_key(&probe_history, 0x0C00_0000_0000_000C) as usize;
             let prev_b = probe_history[HISTORY_LEN - 1];
 
             let mut best_b = b' ';

@@ -377,7 +377,24 @@ fn load_json_samples(path: &Path, formato: Formato) -> Result<Vec<String>> {
         }
         _ => bail!("El formato {:?} no es JSON", formato),
     }
-    Ok(out)
+    Ok(dedup_samples(out))
+}
+
+/// Quita las muestras repetidas exactas (se queda con la primera). En oasst1 cada rama de una
+/// conversación repite los turnos anteriores: el 34 % de las muestras reservadas estaban
+/// también en las de entrenamiento, y la evaluación de oasst1 salía inflada.
+fn dedup_samples(samples: Vec<String>) -> Vec<String> {
+    use std::collections::HashSet;
+    use std::hash::{Hash, Hasher};
+    let mut seen: HashSet<u64> = HashSet::with_capacity(samples.len());
+    samples
+        .into_iter()
+        .filter(|s| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            seen.insert(h.finish())
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -595,6 +612,12 @@ mod tests {
         assert_eq!(s, "P: ¿Qué es Rust? R: Un lenguaje.\nCompilado.\u{3}");
         assert!(format_pair("  ", "x").is_none());
         assert!(format_pair("x", "").is_none());
+    }
+
+    #[test]
+    fn duplicates_are_removed_in_order() {
+        let v = vec!["a".to_string(), "b".to_string(), "a".to_string(), "c".to_string()];
+        assert_eq!(dedup_samples(v), vec!["a", "b", "c"]);
     }
 
     #[test]

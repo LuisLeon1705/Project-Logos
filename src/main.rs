@@ -1,4 +1,5 @@
 pub mod chaos_engine;
+pub mod context_tables;
 pub mod datasets;
 pub mod hdc_memory;
 pub mod trainer;
@@ -54,7 +55,8 @@ OPCIONES
                             1 = entrenamiento secuencial clásico)
   --ronda <KB>              KB que lee cada lector antes de fusionar lo aprendido (por defecto 16)
   --mezcla <modo>           Cómo se combinan los componentes en un cerebro nuevo:
-                            unica (por defecto: un vector de pesos aprendido en línea),
+                            orden (por defecto: un vector de pesos según el contexto más largo
+                            encontrado y si es respuesta), unica (un solo vector),
                             concepto (un vector por nodo conceptual) o fija (pesos originales)
   --mezcla-lr <x>           Tasa de aprendizaje de la mezcla (por defecto 0.005)
   --largo <N>               Bytes máximos por respuesta (chat/preguntar: 800, continuar: 400).
@@ -251,7 +253,7 @@ fn open_sources(cli: &Cli) -> Result<Vec<WeightedSource>> {
 
 fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
     let mut memory = HdcMemory::new(select_compute_device())?;
-    memory.mixer_mode = cli.mezcla.unwrap_or(hdc_memory::MixerMode::Unica);
+    memory.mixer_mode = cli.mezcla.unwrap_or(hdc_memory::MixerMode::Orden);
     if let Some(lr) = cli.mezcla_lr {
         memory.mixer_lr = lr;
     }
@@ -462,7 +464,7 @@ mod tests {
 
     #[test]
     fn test_no_drop_law_and_hdc_dimensions() -> Result<()> {
-        let mut memory = HdcMemory::new(Device::Cpu)?;
+        let mut memory = HdcMemory::with_table_divisor(Device::Cpu, 1024)?;
         assert_eq!(memory.global_inertial_field.data.len(), HDC_DIM);
         assert_eq!(memory.absorbed_ghost_states, 0);
 
@@ -477,14 +479,17 @@ mod tests {
 
     #[test]
     fn test_checkpoint_save_and_load() -> Result<()> {
-        let mut mem1 = HdcMemory::new(Device::Cpu)?;
+        let mut mem1 = HdcMemory::with_table_divisor(Device::Cpu, 1024)?;
         for &b in b"P: hola gato R: miau\x03" {
             mem1.read_byte(b);
         }
+        std::sync::Arc::get_mut(&mut mem1.tables)
+            .expect("unshared tables")
+            .update(crate::context_tables::T_O12, 12345, b'x', 1.0);
         let ckpt_path = std::env::temp_dir().join("logos_test_brain_unit.bin");
         mem1.save_checkpoint(&ckpt_path)?;
 
-        let mut mem2 = HdcMemory::new(Device::Cpu)?;
+        let mut mem2 = HdcMemory::with_table_divisor(Device::Cpu, 1024)?;
         mem2.load_checkpoint(&ckpt_path)?;
         let _ = std::fs::remove_file(&ckpt_path);
 
@@ -493,6 +498,9 @@ mod tests {
         assert_eq!(mem1.history, mem2.history);
         assert_eq!(mem1.word_df, mem2.word_df);
         assert_eq!(mem1.conversational_samples_seen, mem2.conversational_samples_seen);
+        let mut lp = [0.0f32; BYTE_VOCAB];
+        assert!(mem2.tables.o12.log_probs(12345, &mut lp));
+        assert!(lp[b'x' as usize] > lp[b'y' as usize]);
         Ok(())
     }
 
@@ -503,7 +511,7 @@ mod tests {
     fn test_bridge_generalizes_across_phrasings() -> Result<()> {
         let mut t = LogosTrainer::new(
             TrainerConfig::default(),
-            HdcMemory::new(Device::Cpu)?,
+            HdcMemory::with_table_divisor(Device::Cpu, 1024)?,
             ChaosEngine::new(),
         );
         for _ in 0..12 {
@@ -538,8 +546,9 @@ mod tests {
         Ok(())
     }
 
-    /// Merging workers: count-like tables add up every worker's change; the gradient-learned
-    /// mixer averages them (summing made it diverge: 8.65 BPB at 2 MB with 8 readers).
+    /// Merging workers: additive tables add up every worker's change; the gradient-learned
+    /// mixer averages them (summing made it diverge: 8.65 BPB at 2 MB with 8 readers). The
+    /// context tables are not merged here: readers log their changes (see `context_tables`).
     #[test]
     fn test_merge_sums_tables_and_averages_mixer() -> Result<()> {
         // Three brains with 32 KB stack vectors: run on a large stack, like the real program.
@@ -551,50 +560,28 @@ mod tests {
     }
 
     fn merge_check() -> Result<()> {
-        let mut base = HdcMemory::new(Device::Cpu)?;
+        let mut base = HdcMemory::with_table_divisor(Device::Cpu, 1024)?;
         let mut w1 = base.clone();
         let mut w2 = base.clone();
-        w1.trigram_sketch.cells[7] += 1.0;
-        w2.trigram_sketch.cells[7] += 2.0;
+        w1.word_df[7] += 1.0;
+        w2.word_df[7] += 2.0;
         w1.mix_sets[0][3] += 0.4;
         w2.mix_sets[0][3] += 0.2;
         w1.total_steps_trained += 10;
         w2.total_steps_trained += 5;
+        let before_df = base.word_df[7];
         let before_mix = base.mix_sets[0][3];
         base.merge_learning(&[&w1, &w2]);
-        assert!((base.trigram_sketch.cells[7] - 3.0).abs() < 1e-6);
+        assert!((base.word_df[7] - (before_df + 3.0)).abs() < 1e-6);
         assert!((base.mix_sets[0][3] - (before_mix + 0.3)).abs() < 1e-6);
         assert_eq!(base.total_steps_trained, 15);
-
-        // A row near the limit that grows in both readers must be halved once after the
-        // merge, not wiped (summing two halvings used to take it to zero).
-        let row = 3usize;
-        let start = hdc_memory::COUNT_LIMIT - 10.0;
-        base.byte_transition_field.cells[row * 256 + 65] = start;
-        base.byte_transition_field.totals[row] = start;
-        let mut r1 = base.clone();
-        let mut r2 = base.clone();
-        r1.set_deferred_count_limit(true);
-        r2.set_deferred_count_limit(true);
-        for _ in 0..20 {
-            r1.byte_transition_field.add(row, 65, 1.0);
-            r2.byte_transition_field.add(row, 66, 1.0);
-        }
-        base.merge_learning(&[&r1, &r2]);
-        base.enforce_count_limits();
-        let total = base.byte_transition_field.totals[row];
-        let a = base.byte_transition_field.cells[row * 256 + 65];
-        let b = base.byte_transition_field.cells[row * 256 + 66];
-        assert!(total <= hdc_memory::COUNT_LIMIT && total > hdc_memory::COUNT_LIMIT / 2.0 - 1.0);
-        assert!((a - (start + 20.0) / 2.0).abs() < 1e-3);
-        assert!((b - 10.0).abs() < 1e-3);
         Ok(())
     }
 
     /// A prompt made only of function words must not share a key with other such prompts.
     #[test]
     fn test_function_word_prompts_do_not_collide() -> Result<()> {
-        let mut mem = HdcMemory::new(Device::Cpu)?;
+        let mut mem = HdcMemory::with_table_divisor(Device::Cpu, 1024)?;
         let mut keys = Vec::new();
         for q in ["que", "como"] {
             mem.reset_stream_state();
