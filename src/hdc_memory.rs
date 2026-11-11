@@ -66,10 +66,14 @@ pub const HISTORY_LEN: usize = 12;
 /// Extended rolling conversational history window length (48 bytes / 384 bits).
 pub const CONV_HISTORY_LEN: usize = 48;
 
-const CHECKPOINT_MAGIC: &[u8; 8] = b"LOGOS_V4";
+const CHECKPOINT_MAGIC: &[u8; 8] = b"LOGOS_V5";
 
-/// Previous format: identical except that `write_projection` was stored at full width.
-const CHECKPOINT_MAGIC_V3: &[u8; 8] = b"LOGOS_V3";
+/// A row of a count table is halved when its total exceeds this, so recent data keeps a say
+/// and no cell ever saturates (the old capped tables did: measured on a 235 MB brain).
+pub const COUNT_LIMIT: f32 = 1024.0;
+
+/// Additive prior of the count tables: an empty row predicts every byte with 1/256.
+pub const COUNT_PRIOR: f32 = 0.4;
 
 /// The byte readout only ever uses 1 of every 8 HDC dimensions of each byte's row
 /// (dimensions `(b & 7) + 8k`), so `write_projection` stores just those: 256 x 1024.
@@ -83,9 +87,11 @@ pub const COMPONENT_NAMES: [&str; NUM_COMPONENTS] = [
     "hdc", "1B", "2B", "4B", "7B", "12B", "24B", "48B", "puente", "sintaxis", "habituacion",
 ];
 
-/// Hand-tuned mixing weights inherited from the original code (habituation is subtracted).
+/// Starting mixing weights. The context tables and the bridge give log-probabilities, so a
+/// geometric mixture starts from small positive weights; habituation is subtracted. The
+/// `Unica` and `Concepto` mixers learn from here; `Fija` keeps them.
 pub const DEFAULT_MIX: [f32; NUM_COMPONENTS] =
-    [0.08, 0.16, 0.34, 0.55, 0.80, 1.15, 1.45, 1.75, 1.60, 1.0, -1.0];
+    [0.05, 0.10, 0.15, 0.20, 0.20, 0.20, 0.15, 0.15, 0.20, 1.0, -1.0];
 
 /// Decay of the running context mean used to center concept competition (~500 bytes).
 const CONTEXT_MEAN_DECAY: f32 = 0.998;
@@ -221,6 +227,57 @@ impl HyperVector {
     }
 }
 
+/// Adaptive count table: for each row (a hashed context), counts of each of the 256 next bytes
+/// and their total. Rows are halved when the total exceeds [`COUNT_LIMIT`].
+#[derive(Clone)]
+pub struct CountTable {
+    pub cells: Vec<f32>,
+    pub totals: Vec<f32>,
+}
+
+impl CountTable {
+    pub fn new(rows: usize) -> Self {
+        Self {
+            cells: vec![0.0; rows * BYTE_VOCAB],
+            totals: vec![0.0; rows],
+        }
+    }
+
+    /// Adds `amount` to `byte` in `row`, halving the row if its total grows past the limit.
+    #[inline]
+    pub fn add(&mut self, row: usize, byte: u8, amount: f32) {
+        let cells = &mut self.cells[row * BYTE_VOCAB..(row + 1) * BYTE_VOCAB];
+        cells[byte as usize] += amount;
+        self.totals[row] += amount;
+        if self.totals[row] > COUNT_LIMIT {
+            for c in cells.iter_mut() {
+                *c *= 0.5;
+            }
+            self.totals[row] *= 0.5;
+        }
+    }
+
+    /// Removes up to `amount` from `byte` in `row` (never below zero).
+    #[inline]
+    pub fn sub(&mut self, row: usize, byte: u8, amount: f32) {
+        let cell = &mut self.cells[row * BYTE_VOCAB + byte as usize];
+        let taken = amount.min(*cell);
+        *cell -= taken;
+        self.totals[row] = (self.totals[row] - taken).max(0.0);
+    }
+
+    /// Log-probabilities of the 256 next bytes in `row`, with the additive prior.
+    #[inline]
+    pub fn log_probs(&self, row: usize, out: &mut [f32; BYTE_VOCAB]) {
+        let cells = &self.cells[row * BYTE_VOCAB..(row + 1) * BYTE_VOCAB];
+        let denom = (self.totals[row] + BYTE_VOCAB as f32 * COUNT_PRIOR).ln();
+        let empty = COUNT_PRIOR.ln() - denom;
+        for (o, &c) in out.iter_mut().zip(cells.iter()) {
+            *o = if c > 0.0 { (c + COUNT_PRIOR).ln() - denom } else { empty };
+        }
+    }
+}
+
 /// Dot product of two equal-length slices with 16 independent accumulators, which lets the
 /// compiler use SIMD instead of one long serial chain of additions.
 #[inline]
@@ -270,22 +327,22 @@ pub struct HdcMemory {
     /// `(b & 7) + 8k` ($256 \times 1024$ flattened, see [`PROJ_DIM`]).
     pub write_projection: Vec<f32>,
     /// 1-byte transition field (`prev1 -> next_byte`, $256 \times 256$).
-    pub byte_transition_field: Vec<f32>,
+    pub byte_transition_field: CountTable,
     /// 2-byte context transition sketch ($8192 \times 256$).
-    pub trigram_sketch: Vec<f32>,
+    pub trigram_sketch: CountTable,
     /// 4-byte context transition sketch ($32768 \times 256$).
-    pub pentagram_sketch: Vec<f32>,
+    pub pentagram_sketch: CountTable,
     /// 7-byte context transition sketch ($32768 \times 256$).
-    pub octagram_sketch: Vec<f32>,
+    pub octagram_sketch: CountTable,
     /// 12-byte context transition sketch ($65536 \times 256$).
-    pub dodeca_sketch: Vec<f32>,
+    pub dodeca_sketch: CountTable,
     /// 192-bit (24-byte) sliding conversational context sketch ($65536 \times 256$).
-    pub vigesimal_sketch: Vec<f32>,
+    pub vigesimal_sketch: CountTable,
     /// 384-bit (48-byte) sliding conversational context sketch ($65536 \times 256$).
-    pub quadragesima_sketch: Vec<f32>,
+    pub quadragesima_sketch: CountTable,
     /// Per-word conversational bridge ($2 \times 65536 \times 256$, Count-Min):
     /// row = hash(prompt word, last [`BRIDGE_CONTEXT_BYTES`] answer bytes), column = next byte.
-    pub semantic_bridge_sketch: Vec<f32>,
+    pub semantic_bridge_sketch: CountTable,
     /// Learned document frequency of each prompt word (Count-Min-like hashed table).
     pub word_df: Vec<f32>,
     /// Number of conversational samples (`P: ... R:`) whose words were counted in `word_df`.
@@ -378,14 +435,14 @@ impl HdcMemory {
             concept_tension: [1.0 / NUM_CONCEPTS as f32; NUM_CONCEPTS],
             concept_wins: [0; NUM_CONCEPTS],
             write_projection,
-            byte_transition_field: vec![0.0f32; BYTE_VOCAB * BYTE_VOCAB],
-            trigram_sketch: vec![0.0f32; TRIGRAM_BUCKETS * BYTE_VOCAB],
-            pentagram_sketch: vec![0.0f32; PENTAGRAM_BUCKETS * BYTE_VOCAB],
-            octagram_sketch: vec![0.0f32; OCTAGRAM_BUCKETS * BYTE_VOCAB],
-            dodeca_sketch: vec![0.0f32; DODECA_BUCKETS * BYTE_VOCAB],
-            vigesimal_sketch: vec![0.0f32; VIGESIMAL_BUCKETS * BYTE_VOCAB],
-            quadragesima_sketch: vec![0.0f32; QUADRAGESIMA_BUCKETS * BYTE_VOCAB],
-            semantic_bridge_sketch: vec![0.0f32; SEMANTIC_BRIDGE_BUCKETS * BYTE_VOCAB],
+            byte_transition_field: CountTable::new(BYTE_VOCAB),
+            trigram_sketch: CountTable::new(TRIGRAM_BUCKETS),
+            pentagram_sketch: CountTable::new(PENTAGRAM_BUCKETS),
+            octagram_sketch: CountTable::new(OCTAGRAM_BUCKETS),
+            dodeca_sketch: CountTable::new(DODECA_BUCKETS),
+            vigesimal_sketch: CountTable::new(VIGESIMAL_BUCKETS),
+            quadragesima_sketch: CountTable::new(QUADRAGESIMA_BUCKETS),
+            semantic_bridge_sketch: CountTable::new(SEMANTIC_BRIDGE_BUCKETS),
             word_df: vec![0.0f32; WORD_DF_BUCKETS],
             conversational_samples_seen: 0.0,
             learning_enabled: true,
@@ -873,8 +930,9 @@ impl HdcMemory {
     }
 
     /// Computes, for every candidate next byte, the score of each prediction component
-    /// (see [`COMPONENT_NAMES`]): the HDC state readout, the seven context horizons
-    /// (with their hierarchical gating), the per-word bridge, syntax balance and habituation.
+    /// (see [`COMPONENT_NAMES`]): the HDC state readout, the log-probability given by each of
+    /// the seven context horizons and by the per-word bridge, syntax balance and habituation.
+    /// An unseen context gives the same value to every byte, so it adds no information.
     pub fn component_scores(
         &self,
         state: &HyperVector,
@@ -885,28 +943,52 @@ impl HdcMemory {
         let prev2 = history[HISTORY_LEN - 2];
         let prev1 = history[HISTORY_LEN - 1];
 
-        let bigram_offset = (prev1 as usize) * BYTE_VOCAB;
-        let trigram_offset = Self::trigram_bucket(prev2, prev1) * BYTE_VOCAB;
-        let pentagram_offset = Self::pentagram_bucket(history) * BYTE_VOCAB;
-        let octagram_offset = Self::octagram_bucket(history) * BYTE_VOCAB;
-        let dodeca_offset = Self::dodeca_bucket(history) * BYTE_VOCAB;
-        let vigesimal_offset = Self::vigesimal_bucket(&self.conv_history) * BYTE_VOCAB;
-        let quadragesima_offset = Self::quadragesima_bucket(&self.conv_history) * BYTE_VOCAB;
+        let rows = [
+            (&self.byte_transition_field, prev1 as usize),
+            (&self.trigram_sketch, Self::trigram_bucket(prev2, prev1)),
+            (&self.pentagram_sketch, Self::pentagram_bucket(history)),
+            (&self.octagram_sketch, Self::octagram_bucket(history)),
+            (&self.dodeca_sketch, Self::dodeca_bucket(history)),
+            (&self.vigesimal_sketch, Self::vigesimal_bucket(&self.conv_history)),
+            (&self.quadragesima_sketch, Self::quadragesima_bucket(&self.conv_history)),
+        ];
+        for (k, (table, row)) in rows.iter().enumerate() {
+            table.log_probs(*row, &mut c[1 + k]);
+        }
 
-        // Per-word bridge: every prompt word votes for the next answer byte given the last
-        // BRIDGE_CONTEXT_BYTES answer bytes, weighted by how rare the word is.
-        let bridge_rows: Vec<(usize, usize, f64)> = if self.in_response_segment {
-            let ctx = Self::bridge_context_hash(history);
+        // Per-word bridge: each prompt word predicts the next answer byte from the last
+        // BRIDGE_CONTEXT_BYTES answer bytes (Count-Min: minimum of two banks); the words'
+        // predictions are averaged with their learned rarity as weight.
+        let weights = if self.in_response_segment {
             self.prompt_word_weights()
-                .into_iter()
-                .map(|(w, weight)| {
-                    let (r1, r2) = Self::bridge_rows(w, ctx);
-                    (r1 * BYTE_VOCAB, r2 * BYTE_VOCAB, weight)
-                })
-                .collect()
         } else {
             Vec::new()
         };
+        if weights.is_empty() {
+            c[8] = [-(BYTE_VOCAB as f32).ln(); BYTE_VOCAB];
+        } else {
+            let ctx = Self::bridge_context_hash(history);
+            let mut mix = [0.0f32; BYTE_VOCAB];
+            let bank = &self.semantic_bridge_sketch.cells;
+            for (w, weight) in weights {
+                let (r1, r2) = Self::bridge_rows(w, ctx);
+                let row1 = &bank[r1 * BYTE_VOCAB..(r1 + 1) * BYTE_VOCAB];
+                let row2 = &bank[r2 * BYTE_VOCAB..(r2 + 1) * BYTE_VOCAB];
+                let mut mins = [0.0f32; BYTE_VOCAB];
+                let mut total = 0.0f32;
+                for b in 0..BYTE_VOCAB {
+                    mins[b] = row1[b].min(row2[b]);
+                    total += mins[b];
+                }
+                let scale = weight as f32 / (total + BYTE_VOCAB as f32 * COUNT_PRIOR);
+                for b in 0..BYTE_VOCAB {
+                    mix[b] += scale * (mins[b] + COUNT_PRIOR);
+                }
+            }
+            for b in 0..BYTE_VOCAB {
+                c[8][b] = mix[b].max(1e-12).ln();
+            }
+        }
 
         let brace_d = self.brace_depth;
         let paren_d = self.paren_depth;
@@ -920,51 +1002,9 @@ impl HdcMemory {
         }
 
         for b in 0..BYTE_VOCAB {
-            let bigram_score = self.byte_transition_field[bigram_offset + b];
-            let trigram_score = self.trigram_sketch[trigram_offset + b];
-            let raw_pentagram = self.pentagram_sketch[pentagram_offset + b];
-            let raw_octagram = self.octagram_sketch[octagram_offset + b];
-            let raw_dodeca = self.dodeca_sketch[dodeca_offset + b];
-            let raw_vigesimal = self.vigesimal_sketch[vigesimal_offset + b];
-            let raw_quadragesima = self.quadragesima_sketch[quadragesima_offset + b];
-
-            // Hierarchical consensual gating: a longer horizon only speaks when shorter ones agree.
-            let gated_pentagram = if trigram_score > -0.15 && bigram_score > -0.40 {
-                raw_pentagram
-            } else {
-                0.0
-            };
-            let gated_octagram = if gated_pentagram > 0.0 && trigram_score > 0.0 {
-                raw_octagram
-            } else {
-                0.0
-            };
-            let gated_dodeca = if gated_octagram > 0.0 { raw_dodeca } else { 0.0 };
-            let gated_vigesimal = if gated_dodeca > 0.0 || gated_pentagram > 0.25 {
-                raw_vigesimal
-            } else {
-                0.0
-            };
-            let gated_quadragesima = if gated_vigesimal > 0.0 {
-                raw_quadragesima
-            } else {
-                0.0
-            };
-
-            // Count-Min: the minimum across the two banks limits hash-collision inflation.
-            let bridge_score: f64 = bridge_rows
-                .iter()
-                .map(|&(o1, o2, weight)| {
-                    let s1 = self.semantic_bridge_sketch[o1 + b] as f64;
-                    let s2 = self.semantic_bridge_sketch[o2 + b] as f64;
-                    weight * s1.min(s2)
-                })
-                .sum();
-
             let row = &self.write_projection[b * PROJ_DIM..(b + 1) * PROJ_DIM];
-            let hdc_score = dot_f32(row, &phase[b & 7]) / 32.0;
-
-            let syntax_bias = match b as u8 {
+            c[0][b] = dot_f32(row, &phase[b & 7]) / 32.0;
+            c[9][b] = match b as u8 {
                 b'}' if brace_d <= 0 => -1.5,
                 b')' if paren_d <= 0 => -1.5,
                 b']' if bracket_d <= 0 => -1.5,
@@ -972,19 +1012,7 @@ impl HdcMemory {
                 b')' if paren_d > 0 => 0.20,
                 _ => 0.0,
             };
-            let habituation = (self.empirical_byte_dist[b] * 3.6).min(0.90);
-
-            c[0][b] = hdc_score;
-            c[1][b] = bigram_score;
-            c[2][b] = trigram_score;
-            c[3][b] = gated_pentagram;
-            c[4][b] = gated_octagram;
-            c[5][b] = gated_dodeca;
-            c[6][b] = gated_vigesimal;
-            c[7][b] = gated_quadragesima;
-            c[8][b] = bridge_score as f32;
-            c[9][b] = syntax_bias;
-            c[10][b] = habituation;
+            c[10][b] = (self.empirical_byte_dist[b] * 3.6).min(0.90);
         }
         ComponentScores { c }
     }
@@ -1142,90 +1170,50 @@ impl HdcMemory {
             self.absorb_discarded_byte(emitted_byte, 0.002);
         }
 
-        // 1. Update 1-byte transition field
-        let bigram_idx = (prev1 as usize) * BYTE_VOCAB + (target_byte as usize);
-        self.byte_transition_field[bigram_idx] =
-            (self.byte_transition_field[bigram_idx] * 0.997 + lr * 2.0).clamp(-4.0, 7.0);
+        // Context tables are counts: the true byte gains `amount` (scaled by the vital forces
+        // through `plastic_gain`); with friction, the wrongly emitted byte loses a share of it.
+        let amount = plastic_gain.clamp(0.1, 2.5);
+        let penalty = if emitted_byte != target_byte {
+            0.5 * friction_loss * amount
+        } else {
+            0.0
+        };
+        let table_rows = [
+            prev1 as usize,
+            Self::trigram_bucket(prev2, prev1),
+            Self::pentagram_bucket(pre_history),
+            Self::octagram_bucket(pre_history),
+            Self::dodeca_bucket(pre_history),
+            Self::vigesimal_bucket(&self.prev_conv_history),
+            Self::quadragesima_bucket(&self.prev_conv_history),
+        ];
+        let tables: [&mut CountTable; 7] = [
+            &mut self.byte_transition_field,
+            &mut self.trigram_sketch,
+            &mut self.pentagram_sketch,
+            &mut self.octagram_sketch,
+            &mut self.dodeca_sketch,
+            &mut self.vigesimal_sketch,
+            &mut self.quadragesima_sketch,
+        ];
+        for (table, &row) in tables.into_iter().zip(table_rows.iter()) {
+            table.add(row, target_byte, amount);
+            if penalty > 0.0 {
+                table.sub(row, emitted_byte, penalty);
+            }
+        }
 
-        // 2. Update 2-byte trigram sketch
-        let tri_bucket = Self::trigram_bucket(prev2, prev1);
-        let trigram_idx = tri_bucket * BYTE_VOCAB + (target_byte as usize);
-        self.trigram_sketch[trigram_idx] =
-            (self.trigram_sketch[trigram_idx] * 0.998 + lr * 3.0).clamp(-4.0, 9.5);
-
-        // 3. Update 4-byte pentagram sketch
-        let penta_bucket = Self::pentagram_bucket(pre_history);
-        let pentagram_idx = penta_bucket * BYTE_VOCAB + (target_byte as usize);
-        self.pentagram_sketch[pentagram_idx] =
-            (self.pentagram_sketch[pentagram_idx] * 0.9985 + lr * 4.0).clamp(-4.0, 11.0);
-
-        // 4. Update 7-byte octagram sketch
-        let octa_bucket = Self::octagram_bucket(pre_history);
-        let octagram_idx = octa_bucket * BYTE_VOCAB + (target_byte as usize);
-        self.octagram_sketch[octagram_idx] =
-            (self.octagram_sketch[octagram_idx] * 0.999 + lr * 4.6).clamp(-4.0, 12.5);
-
-        // 5. Update 12-byte (96-bit) dodeca sketch
-        let dodeca_bucket = Self::dodeca_bucket(pre_history);
-        let dodeca_idx = dodeca_bucket * BYTE_VOCAB + (target_byte as usize);
-        self.dodeca_sketch[dodeca_idx] =
-            (self.dodeca_sketch[dodeca_idx] * 0.9992 + lr * 5.2).clamp(-4.0, 14.0);
-
-        // 6. Update 24-byte (192-bit) vigesimal sketch & 48-byte (384-bit) quadragesima sketch
-        let vig_bucket = Self::vigesimal_bucket(&self.prev_conv_history);
-        let vig_idx = vig_bucket * BYTE_VOCAB + (target_byte as usize);
-        self.vigesimal_sketch[vig_idx] =
-            (self.vigesimal_sketch[vig_idx] * 0.9994 + lr * 6.0).clamp(-4.0, 16.0);
-
-        let quad_bucket = Self::quadragesima_bucket(&self.prev_conv_history);
-        let quad_idx = quad_bucket * BYTE_VOCAB + (target_byte as usize);
-        self.quadragesima_sketch[quad_idx] =
-            (self.quadragesima_sketch[quad_idx] * 0.9995 + lr * 6.8).clamp(-4.0, 18.0);
-
-        // 7. Per-word conversational bridge, only while reading an answer (`R: ...`).
-        //    Each prompt word learns which byte follows the current answer context.
-        let mut bridge_rows: Vec<(usize, usize)> = Vec::new();
+        // Per-word conversational bridge, only while reading an answer (`R: ...`).
+        // Each prompt word learns which byte follows the current answer context.
         if self.prev_in_response && !self.prompt_words.is_empty() {
             let ctx = Self::bridge_context_hash(pre_history);
             for &w in &self.prompt_words {
                 let (r1, r2) = Self::bridge_rows(w, ctx);
-                bridge_rows.push((r1 * BYTE_VOCAB, r2 * BYTE_VOCAB));
-            }
-            for &(o1, o2) in &bridge_rows {
-                for o in [o1, o2] {
-                    let idx = o + target_byte as usize;
-                    self.semantic_bridge_sketch[idx] =
-                        (self.semantic_bridge_sketch[idx] * 0.9993 + lr * 5.5).clamp(-4.0, 20.0);
-                }
-            }
-        }
-
-        if emitted_byte != target_byte {
-            let bad_bigram = (prev1 as usize) * BYTE_VOCAB + (emitted_byte as usize);
-            self.byte_transition_field[bad_bigram] =
-                (self.byte_transition_field[bad_bigram] - anti_lr * 1.2).clamp(-4.0, 7.0);
-
-            let bad_trigram = tri_bucket * BYTE_VOCAB + (emitted_byte as usize);
-            self.trigram_sketch[bad_trigram] =
-                (self.trigram_sketch[bad_trigram] - anti_lr * 1.8).clamp(-4.0, 9.5);
-
-            let bad_pentagram = penta_bucket * BYTE_VOCAB + (emitted_byte as usize);
-            self.pentagram_sketch[bad_pentagram] =
-                (self.pentagram_sketch[bad_pentagram] - anti_lr * 2.4).clamp(-4.0, 11.0);
-
-            let bad_octagram = octa_bucket * BYTE_VOCAB + (emitted_byte as usize);
-            self.octagram_sketch[bad_octagram] =
-                (self.octagram_sketch[bad_octagram] - anti_lr * 2.8).clamp(-4.0, 12.5);
-
-            let bad_dodeca = dodeca_bucket * BYTE_VOCAB + (emitted_byte as usize);
-            self.dodeca_sketch[bad_dodeca] =
-                (self.dodeca_sketch[bad_dodeca] - anti_lr * 3.2).clamp(-4.0, 14.0);
-
-            for &(o1, o2) in &bridge_rows {
-                for o in [o1, o2] {
-                    let idx = o + emitted_byte as usize;
-                    self.semantic_bridge_sketch[idx] =
-                        (self.semantic_bridge_sketch[idx] - anti_lr * 2.0).clamp(-4.0, 20.0);
+                for r in [r1, r2] {
+                    self.semantic_bridge_sketch.add(r, target_byte, amount);
+                    if penalty > 0.0 {
+                        self.semantic_bridge_sketch.sub(r, emitted_byte, penalty);
+                    }
                 }
             }
         }
@@ -1255,15 +1243,23 @@ impl HdcMemory {
             write_f32_slice(&mut w, &self.concept_tension)?;
             write_f32_slice(&mut w, &self.empirical_byte_dist)?;
             write_f32_slice(&mut w, &self.write_projection)?;
-            write_f32_slice(&mut w, &self.byte_transition_field)?;
-            write_f32_slice(&mut w, &self.trigram_sketch)?;
-            write_f32_slice(&mut w, &self.pentagram_sketch)?;
-            write_f32_slice(&mut w, &self.octagram_sketch)?;
-            write_f32_slice(&mut w, &self.dodeca_sketch)?;
+            write_f32_slice(&mut w, &self.byte_transition_field.cells)?;
+            write_f32_slice(&mut w, &self.byte_transition_field.totals)?;
+            write_f32_slice(&mut w, &self.trigram_sketch.cells)?;
+            write_f32_slice(&mut w, &self.trigram_sketch.totals)?;
+            write_f32_slice(&mut w, &self.pentagram_sketch.cells)?;
+            write_f32_slice(&mut w, &self.pentagram_sketch.totals)?;
+            write_f32_slice(&mut w, &self.octagram_sketch.cells)?;
+            write_f32_slice(&mut w, &self.octagram_sketch.totals)?;
+            write_f32_slice(&mut w, &self.dodeca_sketch.cells)?;
+            write_f32_slice(&mut w, &self.dodeca_sketch.totals)?;
             w.write_all(&self.conv_history)?;
-            write_f32_slice(&mut w, &self.vigesimal_sketch)?;
-            write_f32_slice(&mut w, &self.quadragesima_sketch)?;
-            write_f32_slice(&mut w, &self.semantic_bridge_sketch)?;
+            write_f32_slice(&mut w, &self.vigesimal_sketch.cells)?;
+            write_f32_slice(&mut w, &self.vigesimal_sketch.totals)?;
+            write_f32_slice(&mut w, &self.quadragesima_sketch.cells)?;
+            write_f32_slice(&mut w, &self.quadragesima_sketch.totals)?;
+            write_f32_slice(&mut w, &self.semantic_bridge_sketch.cells)?;
+            write_f32_slice(&mut w, &self.semantic_bridge_sketch.totals)?;
             write_f32_slice(&mut w, &self.word_df)?;
             w.write_all(&self.conversational_samples_seen.to_le_bytes())?;
             w.write_all(&[self.mixer_mode.to_byte()])?;
@@ -1286,8 +1282,11 @@ impl HdcMemory {
         );
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if &magic != CHECKPOINT_MAGIC && &magic != CHECKPOINT_MAGIC_V3 {
-            anyhow::bail!("{:?} no es un cerebro LOGOS_V3/V4", path);
+        if &magic != CHECKPOINT_MAGIC {
+            anyhow::bail!(
+                "{:?} no es un cerebro LOGOS_V5 (formato antiguo: entrena de nuevo con --desde-cero)",
+                path
+            );
         }
         let mut buf = [0u8; 8];
         r.read_exact(&mut buf)?;
@@ -1296,30 +1295,27 @@ impl HdcMemory {
         Ok((steps, u64::from_le_bytes(buf)))
     }
 
-    /// Loads a `LOGOS_V4` (or `LOGOS_V3`, converted on the fly) brain checkpoint. Older formats (`LOGOS_V2`) are rejected because they
-    /// contain the removed position-indexed tables; retrain with `logos entrenar --desde-cero`.
+    /// Loads a `LOGOS_V5` brain checkpoint. Older formats are rejected: V2 had position-indexed
+    /// tables, and V3/V4 stored capped scores instead of counts, so they cannot be converted.
     pub fn load_checkpoint(&mut self, path: &Path) -> Result<()> {
         let file = File::open(path)
-            .with_context(|| format!("Failed to open checkpoint file {:?}", path))?;
+            .with_context(|| format!("No se pudo abrir el cerebro {:?}", path))?;
         let mut r = BufReader::with_capacity(1024 * 1024, file);
 
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if &magic == b"LOGOS_V2" {
+        if &magic != CHECKPOINT_MAGIC {
             anyhow::bail!(
-                "{:?} usa el formato antiguo LOGOS_V2 (tablas por posición ya eliminadas);                  entrena de nuevo con `logos entrenar --desde-cero`",
-                path
+                "{:?} usa un formato antiguo ({}): las tablas eran puntuaciones con tope y no \
+                 conteos. Entrena de nuevo con `logos entrenar --desde-cero`",
+                path,
+                String::from_utf8_lossy(&magic)
             );
-        }
-        let legacy_v3 = &magic == CHECKPOINT_MAGIC_V3;
-        if &magic != CHECKPOINT_MAGIC && !legacy_v3 {
-            anyhow::bail!("Cabecera de checkpoint inválida en {:?}", path);
         }
 
         let mut u64_buf = [0u8; 8];
         r.read_exact(&mut u64_buf)?;
         self.total_steps_trained = u64::from_le_bytes(u64_buf);
-
         r.read_exact(&mut u64_buf)?;
         self.absorbed_ghost_states = u64::from_le_bytes(u64_buf);
 
@@ -1338,48 +1334,39 @@ impl HdcMemory {
             *n = node.norm();
         }
         read_f32_slice(&mut r, &mut self.empirical_byte_dist)?;
-        if legacy_v3 {
-            // V3 stored all 8192 dimensions per byte; keep only the ones the readout uses.
-            let mut full = vec![0.0f32; BYTE_VOCAB * HDC_DIM];
-            read_f32_slice(&mut r, &mut full)?;
-            for b in 0..BYTE_VOCAB {
-                for k in 0..PROJ_DIM {
-                    self.write_projection[b * PROJ_DIM + k] = full[b * HDC_DIM + (b & 7) + 8 * k];
-                }
-            }
-        } else {
-            read_f32_slice(&mut r, &mut self.write_projection)?;
+        read_f32_slice(&mut r, &mut self.write_projection)?;
+        for table in [
+            &mut self.byte_transition_field,
+            &mut self.trigram_sketch,
+            &mut self.pentagram_sketch,
+            &mut self.octagram_sketch,
+            &mut self.dodeca_sketch,
+        ] {
+            read_f32_slice(&mut r, &mut table.cells)?;
+            read_f32_slice(&mut r, &mut table.totals)?;
         }
-        read_f32_slice(&mut r, &mut self.byte_transition_field)?;
-        read_f32_slice(&mut r, &mut self.trigram_sketch)?;
-        read_f32_slice(&mut r, &mut self.pentagram_sketch)?;
-        read_f32_slice(&mut r, &mut self.octagram_sketch)?;
-        read_f32_slice(&mut r, &mut self.dodeca_sketch)?;
-
         r.read_exact(&mut self.conv_history)?;
-        read_f32_slice(&mut r, &mut self.vigesimal_sketch)?;
-        read_f32_slice(&mut r, &mut self.quadragesima_sketch)?;
-        read_f32_slice(&mut r, &mut self.semantic_bridge_sketch)?;
+        for table in [
+            &mut self.vigesimal_sketch,
+            &mut self.quadragesima_sketch,
+            &mut self.semantic_bridge_sketch,
+        ] {
+            read_f32_slice(&mut r, &mut table.cells)?;
+            read_f32_slice(&mut r, &mut table.totals)?;
+        }
         read_f32_slice(&mut r, &mut self.word_df)?;
         r.read_exact(&mut u64_buf)?;
         self.conversational_samples_seen = f64::from_le_bytes(u64_buf);
-        // The mixer section was added later in V4; brains without it keep the fixed weights.
         let mut mode = [0u8; 1];
-        if !legacy_v3 && r.read_exact(&mut mode).is_ok() {
-            self.mixer_mode = MixerMode::from_byte(mode[0]);
-            let mut lr = [0u8; 4];
-            r.read_exact(&mut lr)?;
-            self.mixer_lr = f32::from_le_bytes(lr);
-            for set in self.mix_sets.iter_mut() {
-                read_f32_slice(&mut r, set)?;
-            }
-            if read_f32_slice(&mut r, &mut self.context_mean.data).is_err() {
-                self.context_mean = HyperVector::zeros();
-            }
-        } else {
-            self.mixer_mode = MixerMode::Fija;
+        r.read_exact(&mut mode)?;
+        self.mixer_mode = MixerMode::from_byte(mode[0]);
+        let mut lr = [0u8; 4];
+        r.read_exact(&mut lr)?;
+        self.mixer_lr = f32::from_le_bytes(lr);
+        for set in self.mix_sets.iter_mut() {
+            read_f32_slice(&mut r, set)?;
         }
-
+        read_f32_slice(&mut r, &mut self.context_mean.data)?;
         Ok(())
     }
 }
@@ -1407,15 +1394,23 @@ impl HdcMemory {
                 merge_slices(&mut self.$field, &others, 1.0, $lo, $hi);
             }};
         }
+        macro_rules! sum_counts {
+            ($field:ident) => {{
+                let others: Vec<&[f32]> = workers.iter().map(|w| w.$field.cells.as_slice()).collect();
+                merge_slices(&mut self.$field.cells, &others, 1.0, 0.0, f32::MAX);
+                let others: Vec<&[f32]> = workers.iter().map(|w| w.$field.totals.as_slice()).collect();
+                merge_slices(&mut self.$field.totals, &others, 1.0, 0.0, f32::MAX);
+            }};
+        }
         sum_table!(write_projection, -2.0, 2.0);
-        sum_table!(byte_transition_field, -4.0, 7.0);
-        sum_table!(trigram_sketch, -4.0, 9.5);
-        sum_table!(pentagram_sketch, -4.0, 11.0);
-        sum_table!(octagram_sketch, -4.0, 12.5);
-        sum_table!(dodeca_sketch, -4.0, 14.0);
-        sum_table!(vigesimal_sketch, -4.0, 16.0);
-        sum_table!(quadragesima_sketch, -4.0, 18.0);
-        sum_table!(semantic_bridge_sketch, -4.0, 20.0);
+        sum_counts!(byte_transition_field);
+        sum_counts!(trigram_sketch);
+        sum_counts!(pentagram_sketch);
+        sum_counts!(octagram_sketch);
+        sum_counts!(dodeca_sketch);
+        sum_counts!(vigesimal_sketch);
+        sum_counts!(quadragesima_sketch);
+        sum_counts!(semantic_bridge_sketch);
         sum_table!(word_df, 0.0, f32::MAX);
 
         let mean = 1.0 / n;
@@ -1463,17 +1458,48 @@ impl HdcMemory {
         }
     }
 
+    /// Takes over the stream state of `src` (context, n-gram trace, histories, segment state),
+    /// so a saved brain continues from a real stream position.
+    pub fn adopt_stream_state(&mut self, src: &HdcMemory) {
+        self.active_context.data.copy_from_slice(&src.active_context.data);
+        self.ngram_trace.data.copy_from_slice(&src.ngram_trace.data);
+        self.history = src.history;
+        self.conv_history = src.conv_history;
+        self.prev_conv_history = src.prev_conv_history;
+        self.in_prompt_segment = src.in_prompt_segment;
+        self.in_response_segment = src.in_response_segment;
+        self.prev_in_response = src.prev_in_response;
+        self.word_buf = src.word_buf;
+        self.word_len = src.word_len;
+        self.prompt_words.clone_from(&src.prompt_words);
+        self.prompt_raw_hash = src.prompt_raw_hash;
+        self.brace_depth = src.brace_depth;
+        self.paren_depth = src.paren_depth;
+        self.bracket_depth = src.bracket_depth;
+        self.prev_byte = src.prev_byte;
+        self.prev2_byte = src.prev2_byte;
+        self.last_concept = src.last_concept;
+    }
+
     /// Copies every learned part from `src`, keeping this memory's own stream state.
     pub fn copy_learning_from(&mut self, src: &HdcMemory) {
         self.write_projection.copy_from_slice(&src.write_projection);
-        self.byte_transition_field.copy_from_slice(&src.byte_transition_field);
-        self.trigram_sketch.copy_from_slice(&src.trigram_sketch);
-        self.pentagram_sketch.copy_from_slice(&src.pentagram_sketch);
-        self.octagram_sketch.copy_from_slice(&src.octagram_sketch);
-        self.dodeca_sketch.copy_from_slice(&src.dodeca_sketch);
-        self.vigesimal_sketch.copy_from_slice(&src.vigesimal_sketch);
-        self.quadragesima_sketch.copy_from_slice(&src.quadragesima_sketch);
-        self.semantic_bridge_sketch.copy_from_slice(&src.semantic_bridge_sketch);
+        self.byte_transition_field.cells.copy_from_slice(&src.byte_transition_field.cells);
+        self.byte_transition_field.totals.copy_from_slice(&src.byte_transition_field.totals);
+        self.trigram_sketch.cells.copy_from_slice(&src.trigram_sketch.cells);
+        self.trigram_sketch.totals.copy_from_slice(&src.trigram_sketch.totals);
+        self.pentagram_sketch.cells.copy_from_slice(&src.pentagram_sketch.cells);
+        self.pentagram_sketch.totals.copy_from_slice(&src.pentagram_sketch.totals);
+        self.octagram_sketch.cells.copy_from_slice(&src.octagram_sketch.cells);
+        self.octagram_sketch.totals.copy_from_slice(&src.octagram_sketch.totals);
+        self.dodeca_sketch.cells.copy_from_slice(&src.dodeca_sketch.cells);
+        self.dodeca_sketch.totals.copy_from_slice(&src.dodeca_sketch.totals);
+        self.vigesimal_sketch.cells.copy_from_slice(&src.vigesimal_sketch.cells);
+        self.vigesimal_sketch.totals.copy_from_slice(&src.vigesimal_sketch.totals);
+        self.quadragesima_sketch.cells.copy_from_slice(&src.quadragesima_sketch.cells);
+        self.quadragesima_sketch.totals.copy_from_slice(&src.quadragesima_sketch.totals);
+        self.semantic_bridge_sketch.cells.copy_from_slice(&src.semantic_bridge_sketch.cells);
+        self.semantic_bridge_sketch.totals.copy_from_slice(&src.semantic_bridge_sketch.totals);
         self.word_df.copy_from_slice(&src.word_df);
         self.mix_sets.clone_from(&src.mix_sets);
         for (dst, s) in self.concept_nodes.iter_mut().zip(src.concept_nodes.iter()) {

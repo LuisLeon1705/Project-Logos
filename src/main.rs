@@ -225,8 +225,9 @@ fn open_sources(cli: &Cli) -> Result<Vec<WeightedSource>> {
             continue;
         };
         print!("[Datos] Preparando {} ... ", spec.nombre);
-        let source = SampleSource::open(&spec.nombre, &path, spec.formato)
+        let mut source = SampleSource::open(&spec.nombre, &path, spec.formato)
             .with_context(|| format!("al abrir el dataset {}", spec.nombre))?;
+        source.max_epochs = spec.max_vueltas;
         match source.known_len() {
             Some(n) => println!("{} muestras", n),
             None => println!("lectura en streaming"),
@@ -344,7 +345,9 @@ fn cmd_medir(cli: &Cli) -> Result<()> {
     let mut data: Vec<u8> = Vec::with_capacity(warmup + measured);
     'fill: loop {
         for ws in sources.iter_mut() {
-            data.extend(ws.source.next_training_sample()?.bytes());
+            if let Some(sample) = ws.source.next_training_sample()? {
+                data.extend(sample.bytes());
+            }
             if data.len() >= warmup + measured {
                 break 'fill;
             }
@@ -551,15 +554,15 @@ mod tests {
         let mut base = HdcMemory::new(Device::Cpu)?;
         let mut w1 = base.clone();
         let mut w2 = base.clone();
-        w1.trigram_sketch[7] += 1.0;
-        w2.trigram_sketch[7] += 2.0;
+        w1.trigram_sketch.cells[7] += 1.0;
+        w2.trigram_sketch.cells[7] += 2.0;
         w1.mix_sets[0][3] += 0.4;
         w2.mix_sets[0][3] += 0.2;
         w1.total_steps_trained += 10;
         w2.total_steps_trained += 5;
         let before_mix = base.mix_sets[0][3];
         base.merge_learning(&[&w1, &w2]);
-        assert!((base.trigram_sketch[7] - 3.0).abs() < 1e-6);
+        assert!((base.trigram_sketch.cells[7] - 3.0).abs() < 1e-6);
         assert!((base.mix_sets[0][3] - (before_mix + 0.3)).abs() < 1e-6);
         assert_eq!(base.total_steps_trained, 15);
         Ok(())

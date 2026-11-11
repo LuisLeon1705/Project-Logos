@@ -89,6 +89,14 @@ pub struct DatasetSpec {
     pub peso: usize,
     #[serde(default)]
     pub tamano_mb: Option<f64>,
+    /// Maximum passes over the file during training (0 = no limit). Without a limit the small
+    /// datasets were read 200+ times in a 235 MB run (measured) and got memorized.
+    #[serde(default = "default_vueltas")]
+    pub max_vueltas: u64,
+}
+
+fn default_vueltas() -> u64 {
+    2
 }
 
 fn default_true() -> bool {
@@ -395,6 +403,8 @@ pub struct SampleSource {
     pub consumed: u64,
     /// Número de vueltas completas al archivo.
     pub epochs: u64,
+    /// Vueltas máximas para entrenar (0 = sin límite).
+    pub max_epochs: u64,
 }
 
 impl SampleSource {
@@ -418,6 +428,7 @@ impl SampleSource {
             ordinal: 0,
             consumed: 0,
             epochs: 0,
+            max_epochs: 0,
         })
     }
 
@@ -448,12 +459,24 @@ impl SampleSource {
         bail!("{:?} no contiene ninguna muestra válida", self.path)
     }
 
-    /// Siguiente muestra de entrenamiento (salta las reservadas para evaluación).
-    pub fn next_training_sample(&mut self) -> Result<String> {
+    /// `true` cuando ya se dieron todas las vueltas permitidas para entrenar.
+    pub fn exhausted(&self) -> bool {
+        self.max_epochs > 0 && self.epochs >= self.max_epochs
+    }
+
+    /// Siguiente muestra de entrenamiento (salta las reservadas para evaluación), o `None`
+    /// si el dataset ya dio todas sus vueltas permitidas.
+    pub fn next_training_sample(&mut self) -> Result<Option<String>> {
         loop {
+            if self.exhausted() {
+                return Ok(None);
+            }
             let (ord, s) = self.next_sample()?;
+            if self.exhausted() {
+                return Ok(None);
+            }
             if !is_holdout(ord) {
-                return Ok(s);
+                return Ok(Some(s));
             }
         }
     }

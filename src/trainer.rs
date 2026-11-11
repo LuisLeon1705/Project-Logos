@@ -306,7 +306,13 @@ impl LogosTrainer {
                         break 'outer;
                     }
 
-                    let sample = sources[si].source.next_training_sample()?;
+                    let Some(sample) = sources[si].source.next_training_sample()? else {
+                        if sources.iter().all(|w| w.source.exhausted()) {
+                            println!("\n[Datos] Todos los datasets dieron sus vueltas permitidas (max_vueltas).");
+                            break 'outer;
+                        }
+                        break;
+                    };
                     for byte in sample.bytes() {
                         let (emitted, candidates) = self.step_mirror_cycle(byte);
                         session_bytes += 1;
@@ -333,6 +339,11 @@ impl LogosTrainer {
             }
         }
 
+        // No-Drop Law: the 10 chains are not saved, so absorb them before saving.
+        for k in 0..NUM_CHAINS {
+            let state = self.chaos.chains[k].state_hv.clone();
+            self.memory.absorb_discarded_state(&state, 0.0025);
+        }
         self.save_all(sources, session_bytes, start.elapsed())?;
         println!("==========================================================================================");
         println!(
@@ -413,10 +424,17 @@ impl LogosTrainer {
             for batch in batches.iter_mut() {
                 let mut bytes = 0usize;
                 while bytes < budget {
-                    let sample = next_mixed_sample(sources, &mut cursor)?;
+                    let Some(sample) = next_mixed_sample(sources, &mut cursor)? else {
+                        break;
+                    };
                     bytes += sample.len();
                     batch.push(sample);
                 }
+            }
+
+            if batches.iter().all(|b| b.is_empty()) {
+                println!("\n[Datos] Todos los datasets dieron sus vueltas permitidas (max_vueltas).");
+                break;
             }
 
             // 2. Every reader learns from its own samples, in parallel.
@@ -490,6 +508,19 @@ impl LogosTrainer {
             }
         }
 
+        // No-Drop Law: reader 1 continues as the saved stream; the other readers' stream
+        // states and every reader's 10 chains are absorbed into the inertial field.
+        for (k, reader) in readers.iter().enumerate() {
+            if k == 0 {
+                self.memory.adopt_stream_state(&reader.memory);
+            } else {
+                self.memory.absorb_discarded_state(&reader.memory.active_context, 0.0025);
+                self.memory.absorb_discarded_state(&reader.memory.ngram_trace, 0.0025);
+            }
+            for chain in reader.chaos.chains.iter() {
+                self.memory.absorb_discarded_state(&chain.state_hv, 0.0025);
+            }
+        }
         self.save_all(sources, session_bytes, start.elapsed())?;
         let elapsed = start.elapsed().as_secs_f64().max(1e-6);
         println!("==========================================================================================");
@@ -1040,14 +1071,25 @@ struct MixCursor {
     taken: usize,
 }
 
-/// Next training sample of the mix: `weight` samples from each dataset in turn.
-fn next_mixed_sample(sources: &mut [WeightedSource], cursor: &mut MixCursor) -> Result<String> {
-    if cursor.taken >= sources[cursor.source].weight.max(1) {
-        cursor.source = (cursor.source + 1) % sources.len();
-        cursor.taken = 0;
+/// Next training sample of the mix: `weight` samples from each dataset in turn, skipping
+/// datasets that already used up their passes. `None` when every dataset is used up.
+fn next_mixed_sample(
+    sources: &mut [WeightedSource],
+    cursor: &mut MixCursor,
+) -> Result<Option<String>> {
+    for _ in 0..=sources.len() {
+        if cursor.taken >= sources[cursor.source].weight.max(1)
+            || sources[cursor.source].source.exhausted()
+        {
+            cursor.source = (cursor.source + 1) % sources.len();
+            cursor.taken = 0;
+        }
+        if let Some(sample) = sources[cursor.source].source.next_training_sample()? {
+            cursor.taken += 1;
+            return Ok(Some(sample));
+        }
     }
-    cursor.taken += 1;
-    sources[cursor.source].source.next_training_sample()
+    Ok(None)
 }
 
 /// Ablation configurations: name and the components switched off.
