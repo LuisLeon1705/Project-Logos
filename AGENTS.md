@@ -29,12 +29,21 @@ Cualquier modificación futura a **Project-Logos** **DEBE** respetar estrictamen
 
 ## 2. Mapa de la Memoria (`src/hdc_memory.rs`)
 
-El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V5`, ~415 MB; los V2–V4 ya no se cargan) guarda:
+El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~4.3 GB; los V2–V5 se rechazan) guarda:
 
 1. **Espacio hiperdimensional ($D = 8192$):** `byte_basis` (256 × 8192, SplitMix/logístico determinista), `global_inertial_field` (*No-Drop Law*), `active_context`, `ngram_trace`, `concept_nodes` (64 × 8192), `context_mean` y `write_projection` (256 × 1024: la lectura del byte `b` solo usa las dimensiones `(b & 7) + 8k`, así que solo se guardan esas).
-2. **Horizontes de contexto** (`CountTable`: fila hash → conteos de los 256 bytes siguientes + total de la fila; la puntuación es la log-probabilidad con prior 0.4): `byte_transition_field` (1 B), `trigram_sketch` (2 B, 8 192 filas), `pentagram_sketch` (4 B, 32 768), `octagram_sketch` (7 B, 32 768), `dodeca_sketch` (12 B, 65 536), `vigesimal_sketch` (24 B, 65 536) y `quadragesima_sketch` (48 B, 65 536). Una fila se divide a la mitad cuando su total pasa de `COUNT_LIMIT` = 65 536 (medido a 20 MB: 1024 → 2.245 BPB, 8192 → 2.182, 65 536 → 2.162). Las tablas antiguas tenían un tope por celda y se saturaban: con 235 MB la temperatura ajustada llegaba a 30.
-3. **Puente conversacional por palabra** (`semantic_bridge_sketch`, 2 bancos Count-Min de 65 536 × 256): fila = hash(palabra de la pregunta, últimos `BRIDGE_CONTEXT_BYTES` = 3 bytes de la respuesta). Al generar, cada palabra vota ponderada por su IDF aprendido (`word_df`, `conversational_samples_seen`). Las palabras sin frecuencia aprendida no votan. Si la pregunta solo tiene palabras gramaticales, se usa el hash de sus bytes crudos (nunca una constante compartida).
-4. **Componentes y mezcla:** `component_scores` calcula 11 puntuaciones por byte (`COMPONENT_NAMES`: hdc, 1B…48B, puente, sintaxis, habituación). `mix_sets` las combina; `MixerMode::Unica` (por defecto) aprende un vector, `Concepto` uno por nodo, `Fija` usa `DEFAULT_MIX` (los pesos originales).
+2. **Tablas de contexto** ([`src/context_tables.rs`](src/context_tables.rs), `HdcMemory::tables: Arc<ContextTables>`):
+   - 1 B y 2 B: densas y exactas (`CountTable`, 256 y 65 536 filas × 256 conteos; la fila se divide a la mitad al pasar de `COUNT_LIMIT` = 65 536).
+   - 4 B: `Sparse20` (cubetas de 64 B con 20 pares, 2 vías); 7 B: `Sparse9` (32 B, 9 pares, 2 vías); 12/24/48 B y puente: `Sparse4` (16 B, 4 pares, 4 vías). Presupuestos en `SPARSE_BUDGET_MIB` (4 GiB en total).
+   - Cada cubeta: huella `u16`, masa de escape `u16`, pares (byte, conteo `u16` en unidades de 1/16). Si un contexto no está, la componente es uniforme.
+   - Admisión TinyLFU: contador de 4 bits por contexto (2 hashes, mínimo, envejecimiento por mitades). Un contexto nuevo solo sustituye al más débil del conjunto si se ha visto más veces de las que este suma.
+   - Medido en 8.3 MB del corpus: 4 B tiene 170 000 contextos distintos, 12 B 4.2 M y 48 B 7.7 M; el 76–96 % de los de 12 B o más aparecen una sola vez. Las tablas densas V5 (32 768–65 536 filas) mezclaban decenas de contextos por fila.
+3. **Puente conversacional por palabra** (tabla `bridge`): clave exacta = hash(palabra de la pregunta, últimos `BRIDGE_CONTEXT_BYTES` = 3 bytes de la respuesta). Al generar, votan las palabras cuya clave existe, ponderadas por su IDF aprendido (`word_df`, `conversational_samples_seen`). Si ninguna la tiene, el puente es uniforme. Si la pregunta solo tiene palabras gramaticales, se usa el hash de sus bytes crudos (nunca una constante compartida).
+4. **Componentes y mezcla:** `component_scores` calcula 11 puntuaciones por byte (`COMPONENT_NAMES`: hdc, 1B…48B, puente, sintaxis, habituación) y `order_set`. `mix_sets` las combina:
+   - `MixerMode::Orden` (por defecto): 12 vectores, según el orden más largo encontrado (ninguno/4/7/12/24/48) × dentro o fuera de una respuesta.
+   - `Unica`: un vector.
+   - `Concepto`: uno por nodo.
+   - `Fija`: `DEFAULT_MIX`, los pesos originales.
 5. **Nodos conceptuales:** compiten sobre el contexto **centrado** (`active_context - context_mean`) con penalización por frecuencia de victoria (`CONCEPT_CONSCIENCE` = 3, DeSieno 1988). Sin eso, el nodo 0 ganaba el 100 % de las veces (medido) y los otros 63 nunca aprendían.
 6. Se eliminaron `macro_sketch`, `program_cursor` y el puente antiguo indexado por (hash exacto de frase, posición en la respuesta): eran tablas de reproducción posicional, es decir, plantillas encubiertas.
 
@@ -44,12 +53,13 @@ El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V5`, ~415 MB; los V2
 
 ## 3. Datos y comandos
 
-- Los datasets están en `datasets.json` (repo, archivo, formato, grupo, peso). [`src/datasets.rs`](src/datasets.rs) los descarga con `hf-hub` y los lee en streaming. Los errores de descarga se informan, no se tragan, y **no hay corpus de respaldo embebido**: sin datos, `entrenar` falla con un mensaje.
-- 1 de cada 50 muestras de cada dataset (`HOLDOUT_EVERY`) se reserva para `logos evaluar` y nunca se entrena.
+- Los datasets están en `datasets.json` (repo, archivo, formato, grupo, peso, max_vueltas). [`src/datasets.rs`](src/datasets.rs) los descarga con `hf-hub` y los lee en streaming. Los errores de descarga se informan, no se tragan, y **no hay corpus de respaldo embebido**: sin datos, `entrenar` falla con un mensaje.
+- 1 de cada 50 muestras de cada dataset (`HOLDOUT_EVERY`) se reserva para `logos evaluar` y nunca se entrena. Las muestras repetidas exactas de los JSON se eliminan al cargar (`dedup_samples`): el 34 % de las reservadas de oasst1 estaban también en entrenamiento.
 - `checkpoints/progreso.json` guarda cuántas muestras se consumieron de cada dataset para reanudar.
 - `max_vueltas` (por defecto 2) limita cuántas veces se recorre cada dataset. Con `--bytes` o `--minutos`, cada dataset reparte sus bytes permitidos a lo largo de toda la sesión (`MixCursor::ahead_of_pace`), así la mezcla es la misma del primer byte al último. Gastarlos al principio hacía que los datasets pequeños desaparecieran a mitad y el cerebro los olvidara.
 - CLI en español: `descargar`, `entrenar`, `evaluar`, `medir`, `chat`, `preguntar`, `continuar`, `estado`, `ayuda` (ver `src/main.rs`).
-- `checkpoints/referencia_2mb.bin`: cerebro V5 de 2 MB (semilla 1, 8 lectores) para comparar cambios con `logos evaluar --semilla 1 --muestras 30 --cerebro checkpoints/referencia_2mb.bin`. Para cambios que afecten a la escala, comparar también a 20 MB (unos 12–15 min).
+- `checkpoints/referencia_2mb.bin`: cerebro V6 de 2 MB (semilla 1, 8 lectores, mezcla `orden`; 1.906 BPB) para comparar cambios con `logos evaluar --semilla 1 --muestras 30 --cerebro checkpoints/referencia_2mb.bin`. Para cambios que afecten a la escala, comparar también a 20 MB (unos 13 min).
+- Documentación para usuarios: `docs/COMANDOS.md`, `docs/EXPLICACION.md`, `docs/POTENCIAL.md`. Mantenerlas al día con cada cambio medido.
 
 ---
 
@@ -61,17 +71,26 @@ El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V5`, ~415 MB; los V2
 
 ## 5. Resultados medidos y hoja de ruta
 
-Medido con `evaluar --semilla 1` sobre cerebros de 2 MB (BPB total / en respuestas): pesos fijos 2.791 / 2.995; **mezcla única 2.328 / 2.528**; mezcla por concepto 2.396 / 2.592. Con 400 KB el puente no aportaba (−0.01); con 2 MB sí (+0.09 en respuestas). Velocidad: 925 → 137 µs/byte.
+Historia (tablas V5, cerebros de 2 MB, BPB total / en respuestas): pesos fijos 2.791 / 2.995; **mezcla única 2.328 / 2.528**; mezcla por concepto 2.396 / 2.592. Con 400 KB el puente no aportaba (−0.01); con 2 MB sí (+0.09 en respuestas). Velocidad: 925 → 137 µs/byte.
 
 1. Medir siempre con `logos evaluar` (BPB y ablación) antes y después de cada cambio; conservar solo lo que mejore.
 2. La mezcla por concepto podría ganar con mucho más entrenamiento (más ejemplos por vector); volver a medirla a 50–100 MB.
 3. Probar `BRIDGE_CONTEXT_BYTES` (2–4) midiendo con datos reservados.
-4. **Siguiente cuello de botella: capacidad de las tablas.** Cada fila guarda 256 floats (1 KB), así que los ~415 MB solo dan ~400 000 filas en total. A 235 MB, los datasets de chat y código ya no mejoran respecto a 20 MB (oasst1 2.47 → 2.52, humaneval 2.86 → 3.15) y solo mejoran los cuentos. Idea: filas dispersas (pocas parejas byte/conteo por cubeta, con verificación de hash) para tener decenas de veces más contextos en la misma RAM.
-5. Lo que más pesa ahora (137 µs): las 10 cadenas (~36 µs), la lectura con los 64 nodos (~40 µs) y la proyección (~21 µs).
-6. Entrenamiento con varios lectores (`train_parallel`, `merge_learning`): las tablas de conteo suman deltas, la mezcla (aprendida por gradiente) y los prototipos promedian. Sumar la mezcla diverge (8.65 BPB, medido). Los lectores **no** dividen filas durante la ronda (`set_deferred_count_limit`): si varios dividían la misma fila, la suma de sus mitades negativas la dejaba en cero y se borraban los contextos más frecuentes. Se dividen una vez tras fusionar (`enforce_count_limits`). Corregirlo bajó el BPB a 20 MB de 2.437 a 2.246. Con 8 lectores y rondas de 16 KB: ~25 000–35 000 B/s según la carga de la máquina.
+4. **Capacidad de las tablas (resuelto en V6, vigilar):** con 20 MB, la tabla de 48 B está al 57 % y el puente al 46 % (`evaluar` imprime la ocupación). Si a 235 MB o más se llenan y el BPB deja de bajar, subir `SPARSE_BUDGET_MIB` (la máquina tiene 48 GB).
+5. Lo que más pesa ahora (~121 µs/byte con un lector): el enjambre (~67 µs, de ellos ~20 la proyección) y la lectura con los 64 nodos (~42 µs). La plasticidad sube a ~7 µs por los accesos aleatorios a 4 GB.
+6. Entrenamiento con varios lectores (`train_parallel`):
+   - Las tablas de contexto se comparten (`Arc`) en solo lectura durante la ronda. Cada lector escribe sus cambios en un `TableLog`, que `ContextTables::apply_logs` aplica en orden de lector, con un hilo por tabla (determinista).
+   - El resto se junta en `merge_learning`: la proyección y `word_df` suman deltas; la mezcla, los nodos y las medias promedian (sumar la mezcla diverge: 8.65 BPB).
+   - Historia: en V5 cada lector tenía su copia y se sumaban las diferencias. Las filas divididas a la mitad en varios lectores a la vez quedaban en cero; corregirlo bajó el BPB a 20 MB de 2.437 a 2.246.
+   - Con `--bytes`/`--minutos`, cada dataset con `max_vueltas` reparte sus bytes a lo largo de la sesión (`MixCursor::ahead_of_pace`).
 
-**Curva de escala (semilla 1, 30 muestras, BPB total / respuestas):** 2 MB 2.246 / 2.514 (`referencia_2mb.bin`); 20 MB 2.162 / 2.489; 235 MB 2.222 / 2.644 (antes de las correcciones: 2.725 / 3.395; cerebro V4 antiguo: 3.523 / 3.775).
-7. GPU: diseño en curso en otra rama (`docs/gpu-kernels.md`); un solo flujo no rinde en GPU por la dependencia byte a byte.
+**Resultados (semilla 1, 30 muestras; BPB total / respuestas):**
+- V4, 235 MB: 3.523 / 3.775.
+- V5, 235 MB: 2.725 / 3.395, y 2.222 / 2.644 tras corregir la fusión.
+- V5, 20 MB: 2.162 / 2.489 (oasst1 con duplicados).
+- **V6** (sin duplicados): 2 MB 1.906 / 2.159; 20 MB `unica` 1.679 / 1.925; **20 MB `orden` 1.568 / 1.808**.
+- En V6 a 20 MB el puente aporta +0.09 en respuestas y los horizontes de 12–48 B +0.23.
+7. GPU: diseño en otra rama (`docs/gpu-kernels.md`), hecho para las tablas densas V5; habría que adaptarlo a las tablas dispersas. Un solo flujo no rinde en GPU por la dependencia byte a byte.
 
 ## 6. Prohibido reintroducir
 

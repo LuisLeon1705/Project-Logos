@@ -1,0 +1,206 @@
+# Cómo funciona Project-Logos
+
+Este documento explica cada pieza del sistema, por qué está así y qué se midió. Las cifras son de `logos evaluar --semilla 1 --muestras 30` salvo que se diga otra cosa.
+
+---
+
+## 1. Qué es, en una frase
+
+Un **predictor de bytes** que, leyendo texto byte a byte, aprende *qué byte suele venir después de cada contexto* (los últimos 1, 2, 4, 7, 12, 24 y 48 bytes, y las palabras de la pregunta) y combina esas predicciones con una mezcla aprendida. Para generar texto, predice un byte, lo emite, lo añade al contexto y repite.
+
+No usa redes neuronales profundas, ni atención, ni tokenizador, ni backpropagation. La familia técnica más cercana son los **compresores de mezcla de contextos** (PPM, PAQ) y los **modelos de n-gramas**, con añadidos propios: un estado hiperdimensional, un enjambre caótico y un puente palabra → respuesta.
+
+---
+
+## 2. El protocolo de bytes
+
+Todos los datasets se convierten a dos formas:
+
+- Conversación: `P: <pregunta> R: <respuesta>` seguido del byte `0x03` (fin de muestra).
+- Texto libre (cuentos, código): `<texto>` seguido de `0x03`.
+
+El modelo aprende también cuándo emitir `0x03`: así sabe terminar una respuesta. Mientras lee `P: …` recoge las palabras de la pregunta; desde ` R: ` hasta `0x03` está *dentro de una respuesta*, y solo ahí aprende y usa el puente (sección 6).
+
+Las muestras repetidas exactas se eliminan al cargar los JSON. En oasst1 cada rama de una conversación repite los turnos anteriores: el 34 % de las muestras reservadas para evaluar estaban también en el entrenamiento y la evaluación salía inflada. Tras deduplicar quedan 50 704 muestras de las 65 203.
+
+---
+
+## 3. El ciclo de espejo (un paso por byte)
+
+Cada byte del flujo pasa por [`step_mirror_cycle`](../src/trainer.rs):
+
+1. **Predecir (escribir).** Se calculan 11 puntuaciones por cada uno de los 256 bytes posibles (sección 5) y se mezclan en 256 *potenciales*. El enjambre caótico elige el byte emitido a partir de esos potenciales.
+2. **Re-lectura hipotética.** Se calcula qué estado interno produciría el byte emitido, para compararlo luego con el real.
+3. **Leer.** La mezcla aprende con el byte real (sección 7); después el byte real entra en el estado hiperdimensional y en los historiales.
+4. **Fuerzas vitales.** Se calculan tres números entre 0 y 1:
+   - **Fricción** $\mathcal{L}_{\text{fric}}$: cuánto se equivocó (byte distinto, estado interno distinto del real, sintaxis incoherente).
+   - **Curiosidad** $R_{\text{cur}}$: cuánto sorprendió el byte real y cuánto ayudó a comprimir.
+   - **Sincronía** $R_{\text{sync}}$: cuánto se pusieron de acuerdo las 10 cadenas (orden de Kuramoto).
+5. **Plasticidad local.** Las tablas suman al byte real una cantidad `0.45 + 0.85·curiosidad + 1.15·sincronía` (entre 0.1 y 2.5). Si el byte emitido fue otro, se le resta una parte proporcional a la fricción. Es aprendizaje local, sin gradientes que se propaguen.
+
+---
+
+## 4. El enjambre caótico y la No-Drop Law
+
+[`chaos_engine.rs`](../src/chaos_engine.rs) ejecuta **10 trayectorias deterministas** que acoplan los mapas de Lorenz, logístico y tienda (*tent*), alimentadas por la entropía del propio flujo; no se usa la crate `rand`. Cada cadena propone un byte a partir de los potenciales más su propia perturbación caótica, y el colapso por interferencia de fase elige uno.
+
+**No-Drop Law:** los estados de las 9 cadenas que no ganan no se tiran: se atenúan y se suman al `global_inertial_field` ($D = 8192$), que a su vez alimenta el estado del que lee la componente `hdc`. Lo mismo ocurre con los bytes candidatos descartados y, al terminar un entrenamiento en paralelo, con los estados de todos los lectores.
+
+Medido con honestidad: en la evaluación, el byte que elige el enjambre coincide casi siempre con el de mayor potencial (las columnas *argmax* y *enjambre* de `evaluar` difieren en ±0.2 %). El poder predictivo está sobre todo en las tablas de contexto.
+
+---
+
+## 5. Las 11 componentes de la predicción
+
+[`component_scores`](../src/hdc_memory.rs) da, para cada byte candidato, estas puntuaciones (casi todas son log-probabilidades):
+
+| # | Nombre | De dónde sale |
+| :-- | :-- | :-- |
+| 0 | `hdc` | Lectura del estado hiperdimensional (8192 dimensiones) con la proyección aprendida `write_projection`. |
+| 1–7 | `1B` … `48B` | Tablas de contexto de 1, 2, 4, 7, 12, 24 y 48 bytes (sección 6). |
+| 8 | `puente` | Lo que predicen las palabras de la pregunta para la respuesta (sección 6). |
+| 9 | `sintaxis` | Equilibrio de llaves, paréntesis y corchetes (penaliza cerrar lo que no está abierto). |
+| 10 | `habituación` | Frecuencia global de cada byte (se resta: evita repetir siempre los bytes comunes). |
+
+---
+
+## 6. Las tablas de contexto (formato V6)
+
+Cada tabla responde a la pregunta *"después de este contexto, ¿qué bytes vinieron y cuántas veces?"*. Están en [`context_tables.rs`](../src/context_tables.rs).
+
+### Por qué se rehicieron
+
+Las tablas anteriores (V5) eran densas: cada fila guardaba 256 números (1 KB), así que los 415 MB del cerebro daban solo ~400 000 filas para todos los contextos. Medido en 8.3 MB de datos ya había 4.2 millones de contextos distintos de 12 bytes, 7 de 24 y 7.7 de 48: cada fila mezclaba decenas de contextos sin relación. A partir de ~20 MB el chat y el código dejaban de mejorar.
+
+### Cómo son ahora
+
+| Contexto | Estructura | Bytes siguientes por contexto | Capacidad (4 GB) |
+| :-- | :-- | :-- | --: |
+| 1 byte | densa y exacta, 256 filas | los 256 | 256 |
+| 2 bytes | densa y exacta, 65 536 filas | los 256 | 65 536 |
+| 4 bytes | dispersa, cubetas de 64 B, 2 por conjunto | 20 | 4.1 M |
+| 7 bytes | dispersa, cubetas de 32 B, 2 por línea de caché | 9 | 32.5 M |
+| 12 bytes | dispersa, cubetas de 16 B, 4 por línea de caché | 4 | 55.3 M |
+| 24 bytes | igual | 4 | 47.4 M |
+| 48 bytes | igual | 4 | 31.6 M |
+| puente (palabra + 3 bytes) | igual | 4 | 31.6 M |
+
+Por qué esos números de bytes siguientes: en los datos reales, los 19 bytes más frecuentes cubren el 99.3 % de lo que sigue a un contexto de 4 bytes; 9 cubren el 98.4 % tras 7 bytes, y 4 cubren el 98.6–100 % tras 12, 24 o 48.
+
+Cada cubeta dispersa guarda:
+
+- una **huella** de 16 bits del contexto, para distinguir un acierto real de una colisión (falsos positivos: ~1 de cada 16 000 búsquedas);
+- hasta N pares **(byte, conteo)** en enteros de 16 bits, en unidades de 1/16;
+- una **masa de escape**: lo que sumaban los bytes que se expulsaron de la cubeta. Se reparte entre los bytes no listados, así la probabilidad sigue sumando 1.
+
+Si un contexto no está en la tabla, esa componente da la distribución uniforme: no aporta información, en vez de aportar ruido de otro contexto.
+
+### Qué contexto se queda cuando no hay sitio (admisión TinyLFU)
+
+El 76–96 % de los contextos de 12 bytes o más aparecen **una sola vez**. Si cada contexto nuevo echara a otro, los repetidos (los útiles) se perderían constantemente. Por eso cada tabla lleva un contador aproximado de 4 bits por contexto (dos hashes, se queda el mínimo, y se divide a la mitad cada cierto tiempo para olvidar lo viejo). Un contexto nuevo **solo entra** si se ha visto más veces de las que suma el contexto más débil de su conjunto. Así, los vistos una sola vez nunca desplazan a los que se repiten (Einziger et al., *TinyLFU*, 2017).
+
+### Límite de conteo
+
+Una fila densa se divide a la mitad al pasar de 65 536; una cubeta dispersa, al pasar de ~4 096. Medido a 20 MB con las tablas densas: límite 1024 → 2.245 BPB, 8192 → 2.182 y 65 536 → 2.162. Un límite alto olvida menos.
+
+### El puente por palabra
+
+Mientras lee una respuesta, cada **palabra con contenido** de la pregunta aprende qué byte sigue a los últimos 3 bytes de la respuesta. La clave es exacta (palabra, 3 bytes). Al responder, las palabras cuya clave existe votan, ponderadas por su **rareza aprendida** (IDF): las frecuentes pesan poco y las raras mucho. Las que no tienen la clave no votan, y si no la tiene ninguna, el puente es uniforme.
+
+Así, `"hola, ¿qué hace un gato?"` aprovecha lo aprendido para `gato` aunque esa frase exacta nunca se haya visto. Solo se filtran a mano las palabras gramaticales (artículos, preposiciones, pronombres) y las fórmulas de cortesía, en español e inglés.
+
+Antes del V6 el puente era un Count-Min de 131 072 filas densas: con 235 MB, cada fila mezclaba miles de claves y el puente **restaba** (−0.06 BPB). Con claves exactas **suma**: +0.09 BPB en respuestas a 20 MB.
+
+---
+
+## 7. La mezcla aprendida
+
+Los 11 componentes se combinan con una suma ponderada: potencial(b) = Σ peso_i · puntuación_i(b). Los pesos se aprenden en línea con **regresión logística de una sola capa** sobre el byte real: cada peso se mueve hacia las componentes que puntuaron el byte real mejor que su media. No hay gradientes hacia ninguna otra parte.
+
+Modos (`--mezcla`, se elige al crear el cerebro):
+
+| Modo | Vectores de pesos | Medido a 20 MB (total / respuestas) |
+| :-- | :-- | :-- |
+| **`orden`** (por defecto) | 12: según el contexto más largo encontrado en las tablas (ninguno, 4, 7, 12, 24, 48 bytes) × dentro o fuera de una respuesta | **1.568 / 1.808** |
+| `unica` | 1 para todo | 1.679 / 1.925 |
+| `concepto` | 1 por nodo conceptual (64) | (con tablas V5 a 2 MB rendía peor que `unica`) |
+| `fija` | los pesos originales escritos a mano, sin aprender | (V5 a 2 MB: 2.791 frente a 2.328 de `unica`) |
+
+`orden` gana porque la mezcla puede, por ejemplo, fiarse casi del todo de la tabla de 48 bytes cuando ese contexto existe y bajar el peso del puente o de los contextos cortos.
+
+---
+
+## 8. Estado hiperdimensional y nodos conceptuales
+
+- `active_context` es un vector de 8192 dimensiones que resume lo leído (superposición de las bases de cada byte, con decaimiento). `ngram_trace` hace lo mismo a escala de n-grama.
+- 64 **nodos conceptuales** compiten por representar el contexto **centrado** (se resta la media móvil `context_mean`). Una penalización por frecuencia de victoria (*conciencia*, DeSieno 1988) evita que gane siempre el mismo: sin ella, el nodo 0 ganaba el 100 % de las veces.
+- La componente `hdc` lee este estado con una proyección plástica (`write_projection`, 256 × 1024).
+
+Aporte medido: quitar `hdc` empeora de +0.02 a +0.06 BPB según el tamaño. Es un aporte real pero pequeño frente a las tablas.
+
+---
+
+## 9. Entrenamiento en paralelo
+
+`entrenar` usa por defecto **un lector por núcleo físico**. Cada ronda funciona así:
+
+1. A cada lector le tocan ~16 KB de muestras distintas.
+2. Todos leen a la vez. Las tablas de contexto (4 GB) se **comparten en solo lectura**: cada lector apunta sus cambios en una lista (contexto, byte, cantidad).
+3. Al terminar la ronda, las listas se aplican **en orden fijo** (lector 0, 1, 2…), un hilo por tabla. El resultado no depende de qué hilo fue más rápido: con `--semilla` es reproducible.
+4. El resto de lo aprendido se junta así: la proyección y las frecuencias de palabras suman sus cambios; la mezcla, los nodos y las medias **promedian** sus cambios (sumarlos hacía divergir la mezcla: 8.65 BPB).
+
+Historia: antes cada lector tenía su propia copia del cerebro y se sumaban las diferencias. Cuando una fila se dividía a la mitad en varios lectores a la vez, la suma la dejaba en cero y se borraban justo los contextos más frecuentes. Corregirlo bajó el BPB a 20 MB de 2.437 a 2.246. Con 4 GB, nueve copias habrían sido 36 GB de RAM; con listas de cambios basta con ~4.5 GB.
+
+Coste: un lector no ve sus propios cambios de tablas hasta el final de su ronda de 16 KB.
+
+**Velocidad.** Un lector tarda ~121 µs/byte (unos 8 000 B/s); 8 lectores, 25 000–35 000 B/s según la carga de la máquina. Juntar lo aprendido ocupa ~1 % del tiempo. Lo más caro por byte: el enjambre de 10 cadenas con la proyección (~67 µs) y la lectura con los 64 nodos (~42 µs).
+
+---
+
+## 10. Cómo se reparten los datos
+
+- `datasets.json` define cada dataset con su `peso` (muestras por turno de mezcla) y `max_vueltas` (cuántas veces como máximo se recorre; por defecto 2).
+- Con `--bytes` o `--minutos`, cada dataset con límite **reparte sus bytes a lo largo de toda la sesión** en vez de gastarlos al principio. Así la mezcla es la misma del primer byte al último. Sin esto, los datasets pequeños desaparecían a mitad y el cerebro los olvidaba (rust-explicado pasó de 2.8 a 5.2 BPB).
+- 1 de cada 50 muestras de cada dataset (`HOLDOUT_EVERY`) se reserva para `evaluar` y nunca se entrena.
+
+---
+
+## 11. Cómo se evalúa
+
+`evaluar` lee las muestras reservadas sin aprender y mide:
+
+- **BPB (bits por byte):** cuántos bits haría falta para codificar cada byte real con la probabilidad que le dio el modelo. 8 = no sabe nada; menos es mejor. Las probabilidades salen de un softmax de los potenciales con una **temperatura** ajustada en otra mitad de las muestras reservadas. Una temperatura muy alta indica un modelo muy confiado y muy equivocado: el V4 llegó a 30.
+- **deflate -9** de cada muestra por separado, como referencia que no sabe nada del entrenamiento.
+- **Ablación:** se apaga cada componente y se vuelve a medir. Un Δ positivo significa que la componente aportaba.
+- **Ocupación** de cada tabla dispersa.
+
+---
+
+## 12. Resultados medidos (semilla 1, 30 muestras por dataset)
+
+| Cerebro | BPB total | BPB respuestas | Nota |
+| :-- | --: | --: | :-- |
+| V4, 235 MB (tablas con tope) | 3.523 | 3.775 | tablas saturadas, temperatura 30 |
+| V5, 235 MB (conteos, fusión rota) | 2.725 | 3.395 | |
+| V5, 235 MB (fusión corregida) | 2.222 | 2.644 | peor que V5 a 20 MB: tablas llenas |
+| V5, 20 MB | 2.162 | 2.489 | oasst1 con duplicados (inflado) |
+| **V6, 2 MB** (`referencia_2mb.bin`) | **1.906** | **2.159** | sin duplicados |
+| **V6, 20 MB** | **1.568** | **1.808** | sin duplicados |
+| V6, 235 MB | pendiente | pendiente | |
+
+Detalle de V6 a 20 MB por dataset: alpaca-es 1.415 · alpaca-gpt4-es 1.517 · oasst1 1.661 · rust-explicado 2.212 · humaneval-rust 2.206 · tinystories-valid 1.375 · tinystories-train 1.302 (deflate: 3.8–4.8).
+
+---
+
+## 13. El checkpoint
+
+`checkpoints\logos_brain.bin`, formato `LOGOS_V6`, ~4.3 GB. Guarda:
+
+- los contadores (bytes entrenados, estados absorbidos);
+- el estado hiperdimensional y los 64 nodos;
+- la proyección y los historiales;
+- las 8 tablas de contexto, volcadas tal cual están en memoria, con sus contadores de admisión;
+- las frecuencias de palabras;
+- el modo y los pesos de la mezcla.
+
+Se escribe en un `.tmp` y se renombra, para no corromper el cerebro si se corta a mitad. Los formatos V2–V5 se rechazan con un mensaje: las tablas cambiaron de forma y no se pueden convertir.
