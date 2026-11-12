@@ -19,6 +19,8 @@
 //! write their changes to a [`TableLog`], which is applied afterwards in a fixed order.
 
 use anyhow::Result;
+
+use crate::word_space::WordSpace;
 use rayon::prelude::*;
 use std::io::{Read, Write};
 
@@ -41,7 +43,7 @@ const COUNT_UNIT: f32 = 16.0;
 const SKETCH_MAX: u8 = 15;
 
 /// Number of tables in [`ContextTables`] (and per-table logs in a [`TableLog`]).
-pub const NUM_TABLES: usize = 10;
+pub const NUM_TABLES: usize = 12;
 
 /// Index of each table inside [`ContextTables`] and [`TableLog`].
 pub const T_O1: usize = 0;
@@ -54,6 +56,8 @@ pub const T_O48: usize = 6;
 pub const T_BRIDGE: usize = 7;
 pub const T_W2: usize = 8;
 pub const T_WQ: usize = 9;
+pub const T_WT: usize = 10;
+pub const T_WC: usize = 11;
 
 /// Memory given to each sparse table, in MiB (4 GiB in total with the 64 MiB dense 2-byte
 /// table): 4 B, 7 B, 12 B, 24 B, 48 B and bridge. Each budget includes its admission counters.
@@ -62,6 +66,10 @@ pub const SPARSE_BUDGET_MIB: [usize; 6] = [256, 1024, 896, 768, 512, 512];
 /// Memory of the two word tables, in MiB: last two words (`w2`) and last word + the prompt's
 /// rarest word (`wq`). They are stored in an optional block at the end of the checkpoint.
 pub const WORD_BUDGET_MIB: [usize; 2] = [512, 512];
+
+/// Memory of the two tables that use the word vectors, in MiB: question topic + previous word
+/// + partial word (`wt`), and the semantic bridge, keyed by word group (`wc`).
+pub const KANERVA_BUDGET_MIB: [usize; 2] = [512, 512];
 
 // -------------------------------------------------------------------------------------------
 // Dense tables (orders 1 and 2)
@@ -541,6 +549,14 @@ pub struct ContextTables {
     /// Word model tied to the question: key = hash(the prompt's rarest word, previous word,
     /// current partial word). Only inside an answer.
     pub wq: Sparse9,
+    /// Topic table: key = hash(question topic from the word vectors, previous word, partial
+    /// word). Only inside an answer.
+    pub wt: Sparse9,
+    /// Semantic bridge: like `bridge`, keyed by the group of each question word (similar
+    /// words share a group) instead of the exact word.
+    pub wc: Sparse4,
+    /// Word vectors (Random Indexing).
+    pub words: WordSpace,
 }
 
 /// Changes recorded by a parallel reader during a round, one list per table:
@@ -548,6 +564,8 @@ pub struct ContextTables {
 #[derive(Clone, Default)]
 pub struct TableLog {
     pub entries: [Vec<(u64, u8, f32)>; NUM_TABLES],
+    /// Word-vector additions `(word, neighbor)`.
+    pub word_pairs: Vec<(u64, u64)>,
 }
 
 impl TableLog {
@@ -555,6 +573,7 @@ impl TableLog {
         for e in self.entries.iter_mut() {
             e.clear();
         }
+        self.word_pairs.clear();
     }
 }
 
@@ -574,6 +593,9 @@ impl ContextTables {
             bridge: Sparse4::new(mib(5)),
             w2: Sparse9::new((WORD_BUDGET_MIB[0] << 20) / divisor.max(1)),
             wq: Sparse9::new((WORD_BUDGET_MIB[1] << 20) / divisor.max(1)),
+            wt: Sparse9::new((KANERVA_BUDGET_MIB[0] << 20) / divisor.max(1)),
+            wc: Sparse4::new((KANERVA_BUDGET_MIB[1] << 20) / divisor.max(1)),
+            words: WordSpace::new(divisor),
         }
     }
 
@@ -590,7 +612,9 @@ impl ContextTables {
             T_O48 => self.o48.update(key, byte, amount),
             T_BRIDGE => self.bridge.update(key, byte, amount),
             T_W2 => self.w2.update(key, byte, amount),
-            _ => self.wq.update(key, byte, amount),
+            T_WQ => self.wq.update(key, byte, amount),
+            T_WT => self.wt.update(key, byte, amount),
+            _ => self.wc.update(key, byte, amount),
         }
     }
 
@@ -604,7 +628,7 @@ impl ContextTables {
                 }
             }
         }
-        let Self { o1, o2, o4, o7, o12, o24, o48, bridge, w2, wq } = self;
+        let Self { o1, o2, o4, o7, o12, o24, o48, bridge, w2, wq, wt, wc, words } = self;
         rayon::scope(|s| {
             s.spawn(|_| run(logs, T_O1, |k, b, a| o1.update(k as usize, b, a)));
             s.spawn(|_| run(logs, T_O2, |k, b, a| o2.update(k as usize, b, a)));
@@ -616,6 +640,15 @@ impl ContextTables {
             s.spawn(|_| run(logs, T_BRIDGE, |k, b, a| bridge.update(k, b, a)));
             s.spawn(|_| run(logs, T_W2, |k, b, a| w2.update(k, b, a)));
             s.spawn(|_| run(logs, T_WQ, |k, b, a| wq.update(k, b, a)));
+            s.spawn(|_| run(logs, T_WT, |k, b, a| wt.update(k, b, a)));
+            s.spawn(|_| run(logs, T_WC, |k, b, a| wc.update(k, b, a)));
+            s.spawn(|_| {
+                for log in logs {
+                    for &(w, n) in &log.word_pairs {
+                        words.add(w, n);
+                    }
+                }
+            });
         });
     }
 
@@ -630,10 +663,14 @@ impl ContextTables {
             let (u, t) = tab.occupancy();
             v.push((name, u, t, tab.evictions, tab.refusals));
         }
-        for (name, tab) in [("pal2", &self.w2), ("palP", &self.wq)] {
+        for (name, tab) in [("pal2", &self.w2), ("palP", &self.wq), ("tema", &self.wt)] {
             let (u, t) = tab.occupancy();
             v.push((name, u, t, tab.evictions, tab.refusals));
         }
+        let (u, t) = self.wc.occupancy();
+        v.push(("puenteS", u, t, self.wc.evictions, self.wc.refusals));
+        let (u, t) = self.words.occupancy();
+        v.push(("vectores", u, t, 0, 0));
         v
     }
 
@@ -668,6 +705,19 @@ impl ContextTables {
     pub fn read_word_tables(&mut self, r: &mut impl Read) -> Result<()> {
         self.w2.read_from(r)?;
         self.wq.read_from(r)
+    }
+
+    /// The word vectors and the two tables that use them (optional block, like the word tables).
+    pub fn write_kanerva(&self, w: &mut impl Write) -> Result<()> {
+        self.wt.write_to(w)?;
+        self.wc.write_to(w)?;
+        self.words.write_to(w)
+    }
+
+    pub fn read_kanerva(&mut self, r: &mut impl Read) -> Result<()> {
+        self.wt.read_from(r)?;
+        self.wc.read_from(r)?;
+        self.words.read_from(r)
     }
 }
 
