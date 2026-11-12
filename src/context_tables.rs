@@ -41,7 +41,7 @@ const COUNT_UNIT: f32 = 16.0;
 const SKETCH_MAX: u8 = 15;
 
 /// Number of tables in [`ContextTables`] (and per-table logs in a [`TableLog`]).
-pub const NUM_TABLES: usize = 8;
+pub const NUM_TABLES: usize = 10;
 
 /// Index of each table inside [`ContextTables`] and [`TableLog`].
 pub const T_O1: usize = 0;
@@ -52,10 +52,16 @@ pub const T_O12: usize = 4;
 pub const T_O24: usize = 5;
 pub const T_O48: usize = 6;
 pub const T_BRIDGE: usize = 7;
+pub const T_W2: usize = 8;
+pub const T_WQ: usize = 9;
 
 /// Memory given to each sparse table, in MiB (4 GiB in total with the 64 MiB dense 2-byte
 /// table): 4 B, 7 B, 12 B, 24 B, 48 B and bridge. Each budget includes its admission counters.
 pub const SPARSE_BUDGET_MIB: [usize; 6] = [256, 1024, 896, 768, 512, 512];
+
+/// Memory of the two word tables, in MiB: last two words (`w2`) and last word + the prompt's
+/// rarest word (`wq`). They are stored in an optional block at the end of the checkpoint.
+pub const WORD_BUDGET_MIB: [usize; 2] = [512, 512];
 
 // -------------------------------------------------------------------------------------------
 // Dense tables (orders 1 and 2)
@@ -530,6 +536,11 @@ pub struct ContextTables {
     pub o48: Sparse4,
     /// Per-word bridge: key = hash(prompt word, last answer bytes).
     pub bridge: Sparse4,
+    /// Word model: key = hash(two previous words, current partial word).
+    pub w2: Sparse9,
+    /// Word model tied to the question: key = hash(the prompt's rarest word, previous word,
+    /// current partial word). Only inside an answer.
+    pub wq: Sparse9,
 }
 
 /// Changes recorded by a parallel reader during a round, one list per table:
@@ -561,6 +572,8 @@ impl ContextTables {
             o24: Sparse4::new(mib(3)),
             o48: Sparse4::new(mib(4)),
             bridge: Sparse4::new(mib(5)),
+            w2: Sparse9::new((WORD_BUDGET_MIB[0] << 20) / divisor.max(1)),
+            wq: Sparse9::new((WORD_BUDGET_MIB[1] << 20) / divisor.max(1)),
         }
     }
 
@@ -575,7 +588,9 @@ impl ContextTables {
             T_O12 => self.o12.update(key, byte, amount),
             T_O24 => self.o24.update(key, byte, amount),
             T_O48 => self.o48.update(key, byte, amount),
-            _ => self.bridge.update(key, byte, amount),
+            T_BRIDGE => self.bridge.update(key, byte, amount),
+            T_W2 => self.w2.update(key, byte, amount),
+            _ => self.wq.update(key, byte, amount),
         }
     }
 
@@ -589,7 +604,7 @@ impl ContextTables {
                 }
             }
         }
-        let Self { o1, o2, o4, o7, o12, o24, o48, bridge } = self;
+        let Self { o1, o2, o4, o7, o12, o24, o48, bridge, w2, wq } = self;
         rayon::scope(|s| {
             s.spawn(|_| run(logs, T_O1, |k, b, a| o1.update(k as usize, b, a)));
             s.spawn(|_| run(logs, T_O2, |k, b, a| o2.update(k as usize, b, a)));
@@ -599,6 +614,8 @@ impl ContextTables {
             s.spawn(|_| run(logs, T_O24, |k, b, a| o24.update(k, b, a)));
             s.spawn(|_| run(logs, T_O48, |k, b, a| o48.update(k, b, a)));
             s.spawn(|_| run(logs, T_BRIDGE, |k, b, a| bridge.update(k, b, a)));
+            s.spawn(|_| run(logs, T_W2, |k, b, a| w2.update(k, b, a)));
+            s.spawn(|_| run(logs, T_WQ, |k, b, a| wq.update(k, b, a)));
         });
     }
 
@@ -610,6 +627,10 @@ impl ContextTables {
         let (u, t) = self.o7.occupancy();
         v.push(("7B", u, t, self.o7.evictions, self.o7.refusals));
         for (name, tab) in [("12B", &self.o12), ("24B", &self.o24), ("48B", &self.o48), ("puente", &self.bridge)] {
+            let (u, t) = tab.occupancy();
+            v.push((name, u, t, tab.evictions, tab.refusals));
+        }
+        for (name, tab) in [("pal2", &self.w2), ("palP", &self.wq)] {
             let (u, t) = tab.occupancy();
             v.push((name, u, t, tab.evictions, tab.refusals));
         }
@@ -636,6 +657,17 @@ impl ContextTables {
         self.o24.read_from(r)?;
         self.o48.read_from(r)?;
         self.bridge.read_from(r)
+    }
+
+    /// The word tables, written apart from the others so that brains saved before them load.
+    pub fn write_word_tables(&self, w: &mut impl Write) -> Result<()> {
+        self.w2.write_to(w)?;
+        self.wq.write_to(w)
+    }
+
+    pub fn read_word_tables(&mut self, r: &mut impl Read) -> Result<()> {
+        self.w2.read_from(r)?;
+        self.wq.read_from(r)
     }
 }
 

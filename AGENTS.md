@@ -29,7 +29,7 @@ Cualquier modificación futura a **Project-Logos** **DEBE** respetar estrictamen
 
 ## 2. Mapa de la Memoria (`src/hdc_memory.rs`)
 
-El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~4.1 GB; los V2–V5 se rechazan) guarda:
+El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~5.2 GB; los V2–V5 se rechazan) guarda:
 
 1. **Espacio hiperdimensional ($D = 8192$):** `byte_basis` (256 × 8192, SplitMix/logístico determinista), `global_inertial_field` (*No-Drop Law*), `active_context`, `ngram_trace`, `concept_nodes` (64 × 8192), `context_mean` y `write_projection` (256 × 1024: la lectura del byte `b` solo usa las dimensiones `(b & 7) + 8k`, así que solo se guardan esas).
 2. **Tablas de contexto** ([`src/context_tables.rs`](src/context_tables.rs), `HdcMemory::tables: Arc<ContextTables>`):
@@ -38,8 +38,9 @@ El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~4.1 GB; los V2
    - Cada cubeta: huella `u16`, masa de escape `u16`, pares (byte, conteo `u16` en unidades de 1/16). Si un contexto no está, la componente es uniforme.
    - Admisión TinyLFU: contador de 4 bits por contexto (2 hashes, mínimo, envejecimiento por mitades). Un contexto nuevo solo sustituye al más débil del conjunto si se ha visto más veces de las que este suma.
    - Medido en 8.3 MB del corpus: 4 B tiene 170 000 contextos distintos, 12 B 4.2 M y 48 B 7.7 M; el 76–96 % de los de 12 B o más aparecen una sola vez. Las tablas densas V5 (32 768–65 536 filas) mezclaban decenas de contextos por fila.
+   - **Modelo de palabras** (tablas `w2` y `wq`, `Sparse9` de 512 MB cada una, `WORD_BUDGET_MIB`): `HdcMemory::word_keys` parte `conv_history` en palabras (alfanuméricos y bytes UTF-8, ASCII en minúsculas). `w2` = 2 palabras anteriores + palabra a medias (o el separador); `wq` = `prompt_top_word` (la palabra de la pregunta con mayor IDF) + palabra anterior + palabra a medias, solo en respuestas. Van con sus pesos de mezcla (`LEGACY_COMPONENTS` = 11) en un bloque opcional `WORD` al final del checkpoint, así cargan los cerebros anteriores. A 20 MB: BPB neutro, F1 de generación 0.017 → 0.042 (sin `pal2` 0.023, sin `palP` 0.037).
 3. **Puente conversacional por palabra** (tabla `bridge`): clave exacta = hash(palabra de la pregunta, últimos `BRIDGE_CONTEXT_BYTES` = 3 bytes de la respuesta). Al generar, votan las palabras cuya clave existe, ponderadas por su IDF aprendido (`word_df`, `conversational_samples_seen`). Si ninguna la tiene, el puente es uniforme. Si la pregunta solo tiene palabras gramaticales, se usa el hash de sus bytes crudos (nunca una constante compartida).
-4. **Componentes y mezcla:** `component_scores` calcula 11 puntuaciones por byte (`COMPONENT_NAMES`: hdc, 1B…48B, puente, sintaxis, habituación) y `order_set`. `mix_sets` las combina:
+4. **Componentes y mezcla:** `component_scores` calcula 13 puntuaciones por byte (`COMPONENT_NAMES`: hdc, 1B…48B, puente, sintaxis, habituación, pal2, palP) y `order_set`. `mix_sets` las combina:
    - `MixerMode::Confianza` (por defecto): 60 vectores = `order_set` × 5 niveles de confianza del contexto más largo (`Slot::confidence`: visto < 2, 2–7 o ≥ 8 veces, con uno o varios bytes siguientes). A 20 MB: 1.543 / 1.784 frente a 1.584 / 1.832 de `Orden`, mejor en los 7 datasets.
    - `MixerMode::Orden`: 12 vectores, según el orden más largo encontrado (ninguno/4/7/12/24/48) × dentro o fuera de una respuesta.
    - `Unica`: un vector.
@@ -93,6 +94,7 @@ Historia (tablas V5, cerebros de 2 MB, BPB total / en respuestas): pesos fijos 2
 - `evaluar` imprime qué porcentaje de contextos encuentra cada tabla por dataset. De 20 a 235 MB subieron (alpaca-es 12 B: 63.7 % → 77.5 %): el empeoramiento del chat no era por falta de capacidad.
 - En V6 a 20 MB el puente aporta +0.09 en respuestas y los horizontes de 12–48 B +0.23.
 - **Generación** (`evaluar` la mide desde el paso 1 del plan de mejora; cerebro `confianza` de 20 MB, voraz): el 40 % de las respuestas termina sola (21 % `0x03`, 19 % al escribir ` R: `/` P: `, que ahora corta la generación), el 80 % en el idioma correcto, F1 de palabras de contenido **0.017**, repetición 0.3 %. El F1 casi nulo es el problema a resolver: frases plausibles de otro tema.
+- **Paso 2, modelo de palabras** (20 MB): 1.546 / 1.780 BPB (neutro), generación voraz: 44 % terminan solas, idioma 76 %, **F1 0.042**, repetición 0.8 %. `--apagar <componentes>` apaga componentes al predecir para medir su aporte en la generación.
 - Probado y descartado: `MixerMode::Tramo` (vectores según el tramo de la respuesta: primer byte, 1–7, 8+): 1.551 / 1.789 e idioma correcto 68 %. Muestreo con la temperatura ajustada (≈1.5): bytes raros y UTF-8 roto, F1 0.007; a la mitad, F1 0.021 e idioma 76 % (sin ventaja clara). Generación voraz por defecto; `--temperatura` queda como opción.
 7. GPU: diseño en otra rama (`docs/gpu-kernels.md`), hecho para las tablas densas V5; habría que adaptarlo a las tablas dispersas. Un solo flujo no rinde en GPU por la dependencia byte a byte.
 

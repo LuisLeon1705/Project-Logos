@@ -64,6 +64,7 @@ OPCIONES
                             La respuesta termina antes si el modelo emite su fin de turno.
   --temperatura <x>         Al generar: 0 = siempre el byte más probable (por defecto); mayor
                             que 0 = elige al azar (determinista) según la probabilidad
+  --apagar <a,b>            Apaga componentes al predecir (experimentos), p. ej. pal2,palP
   --detalles                En chat/preguntar muestra qué palabras reconoció
   --cerebro <ruta>          Archivo del cerebro (por defecto checkpoints/logos_brain.bin)
   --datasets <ruta>         Registro de datasets (por defecto datasets.json)
@@ -96,6 +97,7 @@ struct Cli {
     mezcla: Option<hdc_memory::MixerMode>,
     mezcla_lr: Option<f32>,
     temperatura: Option<f32>,
+    apagar: Vec<String>,
     largo: Option<usize>,
     detalles: bool,
     cerebro: Option<PathBuf>,
@@ -143,6 +145,7 @@ fn parse_cli() -> Result<Cli> {
                         .with_context(|| format!("Modo de mezcla desconocido: {}", v))?,
                 );
             }
+            "--apagar" => cli.apagar = value(&mut i, a)?.split(',').map(|x| x.trim().to_string()).collect(),
             "--temperatura" => cli.temperatura = Some(value(&mut i, a)?.parse().context("--temperatura")?),
             "--mezcla-lr" => cli.mezcla_lr = Some(value(&mut i, a)?.parse().context("--mezcla-lr")?),
             "--largo" => cli.largo = Some(value(&mut i, a)?.parse().context("--largo")?),
@@ -268,6 +271,13 @@ fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
     };
     let mut trainer = LogosTrainer::new(trainer_config(cli), memory, chaos);
     trainer.sample_temperature = cli.temperatura.unwrap_or(0.0);
+    for name in &cli.apagar {
+        let i = hdc_memory::COMPONENT_NAMES
+            .iter()
+            .position(|c| c == name)
+            .with_context(|| format!("--apagar: componente desconocida '{}' (hay: {})", name, hdc_memory::COMPONENT_NAMES.join(", ")))?;
+        trainer.memory.disabled_components[i] = true;
+    }
     Ok(trainer)
 }
 
@@ -493,6 +503,10 @@ mod tests {
         std::sync::Arc::get_mut(&mut mem1.tables)
             .expect("unshared tables")
             .update(crate::context_tables::T_O12, 12345, b'x', 1.0);
+        std::sync::Arc::get_mut(&mut mem1.tables)
+            .expect("unshared tables")
+            .update(crate::context_tables::T_W2, 777, b'z', 1.0);
+        mem1.mix_sets[5][12] = 0.625;
         let ckpt_path = std::env::temp_dir().join("logos_test_brain_unit.bin");
         mem1.save_checkpoint(&ckpt_path)?;
 
@@ -508,7 +522,33 @@ mod tests {
         let mut lp = [0.0f32; BYTE_VOCAB];
         assert!(mem2.tables.o12.log_probs(12345, &mut lp) > 0);
         assert!(lp[b'x' as usize] > lp[b'y' as usize]);
+        assert!(mem2.tables.w2.log_probs(777, &mut lp) > 0);
+        assert_eq!(mem2.mix_sets[5][12], 0.625);
         Ok(())
+    }
+
+    /// The word-table keys depend on the words, not on case, spacing or punctuation between
+    /// them; the partial word being written and the topic word change them.
+    #[test]
+    fn test_word_keys_ignore_spacing_and_case() {
+        fn conv(text: &[u8]) -> [u8; hdc_memory::CONV_HISTORY_LEN] {
+            let mut c = [b' '; hdc_memory::CONV_HISTORY_LEN];
+            let n = text.len();
+            c[hdc_memory::CONV_HISTORY_LEN - n..].copy_from_slice(text);
+            c
+        }
+        let a = HdcMemory::word_keys(&conv(b"x el gato ne"), 7);
+        let b = HdcMemory::word_keys(&conv(b"x El,  GATO ne"), 7);
+        assert_eq!(a, b);
+        let c = HdcMemory::word_keys(&conv(b"x el gato no"), 7);
+        assert_ne!(a.0, c.0);
+        let d = HdcMemory::word_keys(&conv(b"x el gato ne"), 8);
+        assert_eq!(a.0, d.0);
+        assert_ne!(a.1, d.1);
+        // After a separator, the separator is part of the key.
+        let e = HdcMemory::word_keys(&conv(b"x el gato "), 7);
+        let f = HdcMemory::word_keys(&conv(b"x el gato,"), 7);
+        assert_ne!(e.0, f.0);
     }
 
     /// The bridge is keyed per word: a question phrased differently from every training prompt

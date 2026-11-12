@@ -12,7 +12,7 @@ Todos los comandos se escriben en **PowerShell** dentro de la carpeta del proyec
 ```
 
 - Tarda de **2.5 a 3 horas** (unos 25 000–35 000 bytes/s con 8 lectores) más ~2 minutos de evaluación.
-- Usa **unos 4.5 GB de RAM** y escribe `checkpoints\logos_brain.bin` (**~4.1 GB**) cada 10 minutos y al terminar. Al guardar necesita otros ~4.1 GB libres de forma temporal (escribe un `.tmp` y luego lo renombra).
+- Usa **unos 5.5 GB de RAM** y escribe `checkpoints\logos_brain.bin` (**~5.2 GB**) cada 10 minutos y al terminar. Al guardar necesita otros ~5.2 GB libres de forma temporal (escribe un `.tmp` y luego lo renombra).
 - `--semilla 1` hace que el resultado sea reproducible y comparable con las cifras de la documentación.
 - `--telemetria 20000000` imprime un informe cada 20 MB. El valor por defecto (20 000 bytes) llena la pantalla.
 - **Ctrl+C** guarda y sale. Para continuar, repite el comando **sin** `--desde-cero`: retoma el cerebro guardado y el progreso de cada dataset.
@@ -67,6 +67,7 @@ Para seguir entrenando un cerebro que ya existe (más datos, otra sesión):
 | `--mezcla-lr <x>` | entrenar (cerebro nuevo) | Tasa de aprendizaje de la mezcla (por defecto 0.005). |
 | `--muestras <N>` | evaluar | Muestras reservadas por dataset (por defecto 30). |
 | `--largo <N>` | chat, preguntar, continuar | Bytes máximos de respuesta (chat/preguntar 800, continuar 400). Termina antes si el modelo emite su fin de turno o empieza otro (` R: ` o ` P: `). |
+| `--apagar <a,b>` | evaluar, chat, preguntar, continuar | Apaga componentes al predecir, para medir cuánto aportan (nombres: hdc, 1B, 2B, 4B, 7B, 12B, 24B, 48B, puente, sintaxis, habituacion, pal2, palP). |
 | `--temperatura <x>` | chat, preguntar, continuar | 0 (por defecto) = siempre el byte más probable. Mayor que 0 = elige al azar, de forma determinista, según la probabilidad. Valores útiles: 0.5–0.8; desde ~1.5 sale texto roto. |
 | `--detalles` | chat, preguntar | Muestra qué palabras de la pregunta reconoció y cuánto pesa cada una. |
 | `--cerebro <ruta>` | todos | Archivo del cerebro (por defecto `checkpoints\logos_brain.bin`). Su progreso se guarda al lado como `<nombre>.progreso.json`. |
@@ -133,7 +134,7 @@ Formatos: `instrucciones_json`, `explicacion_codigo_json`, `humaneval_jsonl`, `c
 
 | Ruta | Qué es |
 | :--- | :--- |
-| `checkpoints\logos_brain.bin` | El cerebro (formato `LOGOS_V6`, ~4.1 GB). |
+| `checkpoints\logos_brain.bin` | El cerebro (formato `LOGOS_V6`, ~5.2 GB). |
 | `checkpoints\progreso.json` | Cuántas muestras se leyeron de cada dataset (para continuar). |
 | `checkpoints\logos_progress.log` | Registro de los informes de entrenamiento. |
 | `checkpoints\referencia_2mb.bin` | Cerebro de 2 MB con semilla 1 para comparar cambios (1.906 BPB). |

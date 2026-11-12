@@ -33,7 +33,7 @@ Las muestras repetidas exactas se eliminan al cargar los JSON. En oasst1 cada ra
 
 Cada byte del flujo pasa por [`step_mirror_cycle`](../src/trainer.rs):
 
-1. **Predecir (escribir).** Se calculan 11 puntuaciones por cada uno de los 256 bytes posibles (sección 5) y se mezclan en 256 *potenciales*. El enjambre caótico elige el byte emitido a partir de esos potenciales.
+1. **Predecir (escribir).** Se calculan 13 puntuaciones por cada uno de los 256 bytes posibles (sección 5) y se mezclan en 256 *potenciales*. El enjambre caótico elige el byte emitido a partir de esos potenciales.
 2. **Re-lectura hipotética.** Se calcula qué estado interno produciría el byte emitido, para compararlo luego con el real.
 3. **Leer.** La mezcla aprende con el byte real (sección 7); después el byte real entra en el estado hiperdimensional y en los historiales.
 4. **Fuerzas vitales.** Se calculan tres números entre 0 y 1:
@@ -54,7 +54,7 @@ Medido con honestidad: en la evaluación, el byte que elige el enjambre coincide
 
 ---
 
-## 5. Las 11 componentes de la predicción
+## 5. Las 13 componentes de la predicción
 
 [`component_scores`](../src/hdc_memory.rs) da, para cada byte candidato, estas puntuaciones (casi todas son log-probabilidades):
 
@@ -65,6 +65,8 @@ Medido con honestidad: en la evaluación, el byte que elige el enjambre coincide
 | 8 | `puente` | Lo que predicen las palabras de la pregunta para la respuesta (sección 6). |
 | 9 | `sintaxis` | Equilibrio de llaves, paréntesis y corchetes (penaliza cerrar lo que no está abierto). |
 | 10 | `habituación` | Frecuencia global de cada byte (se resta: evita repetir siempre los bytes comunes). |
+| 11 | `pal2` | Modelo de palabras: las dos últimas palabras completas y la palabra a medias (sección 6). |
+| 12 | `palP` | Modelo de palabras ligado a la pregunta: la palabra más rara de la pregunta, la última palabra y la palabra a medias. Solo dentro de una respuesta. |
 
 ---
 
@@ -88,6 +90,8 @@ Las tablas anteriores (V5) eran densas: cada fila guardaba 256 números (1 KB), 
 | 24 bytes | igual | 4 | 47.4 M |
 | 48 bytes | igual | 4 | 31.6 M |
 | puente (palabra + 3 bytes) | igual | 4 | 31.6 M |
+| `pal2` (2 palabras + palabra a medias) | como 7 bytes, 512 MB | 9 | 16.3 M |
+| `palP` (palabra rara de la pregunta + última palabra + palabra a medias) | como 7 bytes, 512 MB | 9 | 16.3 M |
 
 Por qué esos números de bytes siguientes: en los datos reales, los 19 bytes más frecuentes cubren el 99.3 % de lo que sigue a un contexto de 4 bytes; 9 cubren el 98.4 % tras 7 bytes, y 4 cubren el 98.6–100 % tras 12, 24 o 48.
 
@@ -98,6 +102,15 @@ Cada cubeta dispersa guarda:
 - una **masa de escape**: lo que sumaban los bytes que se expulsaron de la cubeta. Se reparte entre los bytes no listados, así la probabilidad sigue sumando 1.
 
 Si un contexto no está en la tabla, esa componente da la distribución uniforme: no aporta información, en vez de aportar ruido de otro contexto.
+
+### El modelo de palabras
+
+Las tablas de bytes exigen que el contexto coincida byte a byte: «el gato ne» y «El,  GATO ne» son contextos distintos. Las dos tablas de palabras parten el texto en palabras (letras, dígitos y bytes UTF-8, con las mayúsculas ASCII pasadas a minúsculas) e ignoran lo que hay entre ellas. Su clave es:
+
+- `pal2`: las dos palabras anteriores + la palabra que se está escribiendo (o, si no hay ninguna a medias, el separador que acaba de salir);
+- `palP`: la palabra de la pregunta con mayor IDF + la palabra anterior + la palabra a medias.
+
+Medido a 20 MB, casi no cambian el BPB (1.546 / 1.780 frente a 1.543 / 1.784: el puente y las tablas de bytes ya predicen esos bytes cuando el texto es el de entrenamiento). Lo que mejoran es la **generación**: el F1 de palabras en común con la respuesta real pasa de 0.017 a 0.042 y las respuestas que terminan solas, del 40 % al 44 %. Cuando el modelo genera texto propio, los contextos de bytes dejan de coincidir antes que los de palabras. Apagando cada una al generar (`--apagar`): sin `pal2` el F1 baja a 0.023, sin `palP` a 0.037; aporta sobre todo `pal2`, y las dos juntas son lo mejor.
 
 ### Qué contexto se queda cuando no hay sitio (admisión TinyLFU)
 
@@ -216,12 +229,12 @@ Detalle de V6 a 235 MB con 1 vuelta: alpaca-es 1.317 · alpaca-gpt4-es 1.341 · 
 
 ## 13. El checkpoint
 
-`checkpoints\logos_brain.bin`, formato `LOGOS_V6`, ~4.1 GB. Guarda:
+`checkpoints\logos_brain.bin`, formato `LOGOS_V6`, ~5.2 GB. Guarda:
 
 - los contadores (bytes entrenados, estados absorbidos);
 - el estado hiperdimensional y los 64 nodos;
 - la proyección y los historiales;
-- las 8 tablas de contexto, volcadas tal cual están en memoria, con sus contadores de admisión;
+- las 10 tablas de contexto, volcadas tal cual están en memoria, con sus contadores de admisión (las dos de palabras, en un bloque opcional al final: los cerebros guardados antes cargan sin ellas);
 - las frecuencias de palabras;
 - el modo y los pesos de la mezcla.
 

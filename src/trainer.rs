@@ -747,10 +747,10 @@ impl LogosTrainer {
         let mut grand = EvalAcc::new(n_cfg);
         // Per dataset: bytes where each sparse table had the context (4..48 B over all bytes,
         // bridge over answer bytes).
-        let mut found: Vec<(String, [u64; 6], u64, u64)> = Vec::new();
+        let mut found: Vec<(String, [u64; 8], u64, u64)> = Vec::new();
         for (si, ws) in sources.iter().enumerate() {
             let mut acc = EvalAcc::new(n_cfg);
-            let mut hit_counts = [0u64; 6];
+            let mut hit_counts = [0u64; 8];
             let constant_byte = argmax(&self.memory.empirical_byte_dist);
             for sample in &report[si] {
                 self.walk_sample(sample, |predicted, pots, target, in_answer, hits| {
@@ -802,20 +802,22 @@ impl LogosTrainer {
 
         println!("\n  CONTEXTOS ENCONTRADOS en las tablas (% de bytes; el puente, % de bytes de respuesta)");
         println!(
-            "  {:<18} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7}",
-            "dataset", "4B", "7B", "12B", "24B", "48B", "puente"
+            "  {:<18} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6}",
+            "dataset", "4B", "7B", "12B", "24B", "48B", "puente", "pal2", "palP"
         );
         for (name, h, bytes, answer) in &found {
             let pct = |x: u64, n: u64| 100.0 * x as f64 / n.max(1) as f64;
             println!(
-                "  {:<18} {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>6.1}%",
+                "  {:<18} {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>6.1}% {:>5.1}% {:>5.1}%",
                 name,
                 pct(h[0], *bytes),
                 pct(h[1], *bytes),
                 pct(h[2], *bytes),
                 pct(h[3], *bytes),
                 pct(h[4], *bytes),
-                pct(h[5], *answer)
+                pct(h[5], *answer),
+                pct(h[6], *bytes),
+                pct(h[7], *answer)
             );
         }
 
@@ -942,7 +944,7 @@ impl LogosTrainer {
     /// the byte belongs to an answer (`R: ...`).
     fn walk_sample<F>(&mut self, sample: &str, mut f: F)
     where
-        F: FnMut(u8, &[[f32; BYTE_VOCAB]], u8, bool, [bool; 6]),
+        F: FnMut(u8, &[[f32; BYTE_VOCAB]], u8, bool, [bool; 8]),
     {
         self.memory.reset_stream_state();
         self.memory.read_byte(END_OF_SAMPLE);
@@ -1350,12 +1352,15 @@ fn next_mixed_sample(
 }
 
 /// Ablation configurations: name and the components switched off.
-const ABLATIONS: [(&str, &[usize]); 5] = [
+const ABLATIONS: [(&str, &[usize]); 8] = [
     ("completo", &[]),
     ("sin hdc", &[0]),
     ("sin puente", &[8]),
     ("sin 12-48B", &[5, 6, 7]),
-    ("solo 1-4B", &[0, 4, 5, 6, 7, 8]),
+    ("sin pal2", &[11]),
+    ("sin palP", &[12]),
+    ("sin palabras", &[11, 12]),
+    ("solo 1-4B", &[0, 4, 5, 6, 7, 8, 11, 12]),
 ];
 
 /// Bytes per dataset used to fit the softmax temperature.
