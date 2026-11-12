@@ -55,8 +55,9 @@ OPCIONES
                             1 = entrenamiento secuencial clásico)
   --ronda <KB>              KB que lee cada lector antes de fusionar lo aprendido (por defecto 16)
   --mezcla <modo>           Cómo se combinan los componentes en un cerebro nuevo:
-                            orden (por defecto: un vector de pesos según el contexto más largo
-                            encontrado y si es respuesta), unica (un solo vector),
+                            confianza (por defecto: un vector de pesos según el contexto más
+                            largo encontrado, cuántas veces se vio y si es respuesta), orden
+                            (sin lo de cuántas veces), unica (un solo vector),
                             concepto (un vector por nodo conceptual) o fija (pesos originales)
   --mezcla-lr <x>           Tasa de aprendizaje de la mezcla (por defecto 0.005)
   --largo <N>               Bytes máximos por respuesta (chat/preguntar: 800, continuar: 400).
@@ -253,7 +254,7 @@ fn open_sources(cli: &Cli) -> Result<Vec<WeightedSource>> {
 
 fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
     let mut memory = HdcMemory::new(select_compute_device())?;
-    memory.mixer_mode = cli.mezcla.unwrap_or(hdc_memory::MixerMode::Orden);
+    memory.mixer_mode = cli.mezcla.unwrap_or(hdc_memory::MixerMode::Confianza);
     if let Some(lr) = cli.mezcla_lr {
         memory.mixer_lr = lr;
     }
@@ -499,7 +500,7 @@ mod tests {
         assert_eq!(mem1.word_df, mem2.word_df);
         assert_eq!(mem1.conversational_samples_seen, mem2.conversational_samples_seen);
         let mut lp = [0.0f32; BYTE_VOCAB];
-        assert!(mem2.tables.o12.log_probs(12345, &mut lp));
+        assert!(mem2.tables.o12.log_probs(12345, &mut lp) > 0);
         assert!(lp[b'x' as usize] > lp[b'y' as usize]);
         Ok(())
     }

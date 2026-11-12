@@ -89,6 +89,9 @@ pub enum MixerMode {
     /// or 48 bytes) x (inside an answer or not): 12 vectors. Lets the mixer trust the bridge
     /// or the short orders less when a long context matched, and tell "not found" from "flat".
     Orden,
+    /// Like `Orden`, times how much the longest context can be trusted (seen < 2 times, 2..8
+    /// or 8+ times, with one or several next bytes): 60 vectors.
+    Confianza,
 }
 
 impl MixerMode {
@@ -98,6 +101,7 @@ impl MixerMode {
             "unica" | "única" => Some(Self::Unica),
             "concepto" => Some(Self::Concepto),
             "orden" => Some(Self::Orden),
+            "confianza" => Some(Self::Confianza),
             _ => None,
         }
     }
@@ -107,6 +111,7 @@ impl MixerMode {
             Self::Unica => 1,
             Self::Concepto => 2,
             Self::Orden => 3,
+            Self::Confianza => 4,
         }
     }
     fn from_byte(b: u8) -> Self {
@@ -114,6 +119,7 @@ impl MixerMode {
             1 => Self::Unica,
             2 => Self::Concepto,
             3 => Self::Orden,
+            4 => Self::Confianza,
             _ => Self::Fija,
         }
     }
@@ -130,6 +136,9 @@ pub struct ComponentScores {
     /// Mixing vector for [`MixerMode::Orden`]: 2 x (longest order found: 0 = none, 1 = 4 B,
     /// 2 = 7 B, 3 = 12 B, 4 = 24 B, 5 = 48 B) + (1 inside an answer).
     pub order_set: usize,
+    /// Mixing vector for [`MixerMode::Confianza`]: `order_set` x 5 + confidence of the longest
+    /// context found (0..4, see [`crate::context_tables::SparseTable::log_probs`]).
+    pub conf_set: usize,
     /// Whether each sparse table had the current context: 4, 7, 12, 24, 48 B and the bridge
     /// (diagnostics in `evaluar`).
     pub hits: [bool; 6],
@@ -842,15 +851,18 @@ impl HdcMemory {
         t.o48.prefetch(keys[6]);
         t.o1.log_probs(keys[0] as usize, &mut c[1]);
         t.o2.log_probs(keys[1] as usize, &mut c[2]);
-        let hits = [
+        let conf = [
             t.o4.log_probs(keys[2], &mut c[3]),
             t.o7.log_probs(keys[3], &mut c[4]),
             t.o12.log_probs(keys[4], &mut c[5]),
             t.o24.log_probs(keys[5], &mut c[6]),
             t.o48.log_probs(keys[6], &mut c[7]),
         ];
+        let hits = conf.map(|x| x > 0);
         let longest = hits.iter().rposition(|&h| h).map_or(0, |i| i + 1);
         let order_set = 2 * longest + self.in_response_segment as usize;
+        let longest_conf = if longest == 0 { 0 } else { conf[longest - 1] as usize - 1 };
+        let conf_set = order_set * 5 + longest_conf;
 
         // Per-word bridge: each prompt word that has been seen with the current answer
         // context (last BRIDGE_CONTEXT_BYTES bytes) predicts the next byte; the predictions
@@ -908,7 +920,7 @@ impl HdcMemory {
             };
             c[10][b] = (self.empirical_byte_dist[b] * 3.6).min(0.90);
         }
-        ComponentScores { c, order_set, hits: hits6 }
+        ComponentScores { c, order_set, conf_set, hits: hits6 }
     }
 
     /// Combines component scores with a weight vector into 256 byte potentials.
@@ -933,6 +945,7 @@ impl HdcMemory {
         match self.mixer_mode {
             MixerMode::Concepto => self.last_concept,
             MixerMode::Orden => scores.order_set,
+            MixerMode::Confianza => scores.conf_set,
             _ => 0,
         }
     }

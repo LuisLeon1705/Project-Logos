@@ -40,7 +40,8 @@ El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~4.1 GB; los V2
    - Medido en 8.3 MB del corpus: 4 B tiene 170 000 contextos distintos, 12 B 4.2 M y 48 B 7.7 M; el 76–96 % de los de 12 B o más aparecen una sola vez. Las tablas densas V5 (32 768–65 536 filas) mezclaban decenas de contextos por fila.
 3. **Puente conversacional por palabra** (tabla `bridge`): clave exacta = hash(palabra de la pregunta, últimos `BRIDGE_CONTEXT_BYTES` = 3 bytes de la respuesta). Al generar, votan las palabras cuya clave existe, ponderadas por su IDF aprendido (`word_df`, `conversational_samples_seen`). Si ninguna la tiene, el puente es uniforme. Si la pregunta solo tiene palabras gramaticales, se usa el hash de sus bytes crudos (nunca una constante compartida).
 4. **Componentes y mezcla:** `component_scores` calcula 11 puntuaciones por byte (`COMPONENT_NAMES`: hdc, 1B…48B, puente, sintaxis, habituación) y `order_set`. `mix_sets` las combina:
-   - `MixerMode::Orden` (por defecto): 12 vectores, según el orden más largo encontrado (ninguno/4/7/12/24/48) × dentro o fuera de una respuesta.
+   - `MixerMode::Confianza` (por defecto): 60 vectores = `order_set` × 5 niveles de confianza del contexto más largo (`Slot::confidence`: visto < 2, 2–7 o ≥ 8 veces, con uno o varios bytes siguientes). A 20 MB: 1.543 / 1.784 frente a 1.584 / 1.832 de `Orden`, mejor en los 7 datasets.
+   - `MixerMode::Orden`: 12 vectores, según el orden más largo encontrado (ninguno/4/7/12/24/48) × dentro o fuera de una respuesta.
    - `Unica`: un vector.
    - `Concepto`: uno por nodo.
    - `Fija`: `DEFAULT_MIX`, los pesos originales.
@@ -76,7 +77,7 @@ Historia (tablas V5, cerebros de 2 MB, BPB total / en respuestas): pesos fijos 2
 1. Medir siempre con `logos evaluar` (BPB y ablación) antes y después de cada cambio; conservar solo lo que mejore.
 2. La mezcla por concepto podría ganar con mucho más entrenamiento (más ejemplos por vector); volver a medirla a 50–100 MB.
 3. Probar `BRIDGE_CONTEXT_BYTES` (2–4) midiendo con datos reservados.
-4. **Capacidad de las tablas (resuelto en V6, vigilar):** con 20 MB, la tabla de 48 B está al 57 % y el puente al 46 %; con 235 MB, 24 B, 48 B y puente al ~100 % (`evaluar` imprime la ocupación y los contextos encontrados). Si a 235 MB o más se llenan y el BPB deja de bajar, subir `SPARSE_BUDGET_MIB` (la máquina tiene 48 GB).
+4. **Capacidad de las tablas (resuelto en V6, vigilar):** con 20 MB, la tabla de 48 B está al 57 % y el puente al 46 %; con 235 MB (1 vuelta), 24 B y 48 B al 100 %, puente al 98 % y 12 B al 79 % (`evaluar` imprime la ocupación y los contextos encontrados). Si a 235 MB o más se llenan y el BPB deja de bajar, subir `SPARSE_BUDGET_MIB` (la máquina tiene 48 GB).
 5. Lo que más pesa ahora (~121 µs/byte con un lector): el enjambre (~67 µs, de ellos ~20 la proyección) y la lectura con los 64 nodos (~42 µs). La plasticidad sube a ~7 µs por los accesos aleatorios a 4 GB.
 6. Entrenamiento con varios lectores (`train_parallel`):
    - Las tablas de contexto se comparten (`Arc`) en solo lectura durante la ronda. Cada lector escribe sus cambios en un `TableLog`, que `ContextTables::apply_logs` aplica en orden de lector, con un hilo por tabla (determinista).
@@ -88,7 +89,7 @@ Historia (tablas V5, cerebros de 2 MB, BPB total / en respuestas): pesos fijos 2
 - V4, 235 MB: 3.523 / 3.775.
 - V5, 235 MB: 2.725 / 3.395, y 2.222 / 2.644 tras corregir la fusión.
 - V5, 20 MB: 2.162 / 2.489 (oasst1 con duplicados).
-- **V6** (sin duplicados): 2 MB 1.906 / 2.159; 20 MB `unica` 1.679 / 1.925; **20 MB `orden` 1.568 / 1.808**; 235 MB con 2 vueltas 1.550 / 1.896 (cuentos mejor, chat peor que a 20 MB por la segunda vuelta; con `max_vueltas` 1 está pendiente de medir).
+- **V6** (sin duplicados): 2 MB 1.906 / 2.159; 20 MB `unica` 1.679 / 1.925; 20 MB `orden` 1.568 / 1.808 (con 2 vueltas; 1.584 / 1.832 con 1); **20 MB `confianza` 1.543 / 1.784**; 235 MB con 2 vueltas 1.550 / 1.896 (chat peor que a 20 MB por la segunda vuelta); **235 MB con 1 vuelta 1.498 / 1.785** (el mejor; rust-explicado 2.612 frente a 2.212 a 20 MB: sus contextos pierden contra TinyStories en tablas llenas).
 - `evaluar` imprime qué porcentaje de contextos encuentra cada tabla por dataset. De 20 a 235 MB subieron (alpaca-es 12 B: 63.7 % → 77.5 %): el empeoramiento del chat no era por falta de capacidad.
 - En V6 a 20 MB el puente aporta +0.09 en respuestas y los horizontes de 12–48 B +0.23.
 7. GPU: diseño en otra rama (`docs/gpu-kernels.md`), hecho para las tablas densas V5; habría que adaptarlo a las tablas dispersas. Un solo flujo no rinde en GPU por la dependencia byte a byte.

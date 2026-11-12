@@ -240,6 +240,20 @@ impl<const N: usize, const P: usize> Slot<N, P> {
         }
     }
 
+    /// Confidence code of this context (see [`SparseTable::log_probs`]).
+    fn confidence(&self) -> u8 {
+        let n = self.total() as f32 / COUNT_UNIT;
+        let listed = self.counts.iter().filter(|&&c| c > 0).count();
+        let single = listed == 1 && self.escape == 0;
+        if n < 2.0 {
+            1
+        } else if n < 8.0 {
+            2 + single as u8
+        } else {
+            4 + single as u8
+        }
+    }
+
     /// Probability of each listed byte and of every unlisted byte: `(pairs, other)`.
     fn probs(&self) -> ([(u8, f32); N], usize, f32) {
         let mut pairs = [(0u8, 0.0f32); N];
@@ -338,18 +352,20 @@ impl<const N: usize, const P: usize, const W: usize> SparseTable<N, P, W> {
         self.sets[set].ways.iter().find(|s| s.tag == tag)
     }
 
-    /// Log-probabilities of the next byte after the context `key`. Returns `false` (and a
-    /// uniform distribution) when the context is not in the table.
+    /// Log-probabilities of the next byte after the context `key`, and how much the context
+    /// can be trusted: 0 = not in the table (uniform distribution), 1 = seen less than 2
+    /// times, 2/3 = 2..8 times with several / a single next byte, 4/5 = 8 or more times with
+    /// several / a single next byte.
     #[inline]
-    pub fn log_probs(&self, key: u64, out: &mut [f32; VOCAB]) -> bool {
+    pub fn log_probs(&self, key: u64, out: &mut [f32; VOCAB]) -> u8 {
         match self.find(key) {
             Some(slot) => {
                 slot.log_probs(out);
-                true
+                slot.confidence()
             }
             None => {
                 out.fill(-(VOCAB as f32).ln());
-                false
+                0
             }
         }
     }
@@ -704,7 +720,7 @@ mod tests {
         }
         t.update(key, b'b', 1.0);
         let mut lp = [0.0f32; VOCAB];
-        assert!(t.log_probs(key, &mut lp));
+        assert!(t.log_probs(key, &mut lp) > 0);
         assert!(lp[b'a' as usize] > lp[b'b' as usize]);
         assert!(lp[b'b' as usize] > lp[b'z' as usize]);
         // Five distinct next bytes in a 4-pair slot: the weakest goes to the escape mass.
@@ -719,7 +735,7 @@ mod tests {
         };
         assert!((sum - 1.0).abs() < 1e-4, "probabilities sum to {}", sum);
         // An unknown context is a miss with a uniform distribution.
-        assert!(!t.log_probs(context_key(b"otra cosa", 7), &mut lp));
+        assert_eq!(t.log_probs(context_key(b"otra cosa", 7), &mut lp), 0);
         assert!((lp[0] + (VOCAB as f32).ln()).abs() < 1e-6);
     }
 

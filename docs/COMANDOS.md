@@ -63,7 +63,7 @@ Para seguir entrenando un cerebro que ya existe (más datos, otra sesión):
 | `--hilos <N>` | entrenar | Lectores en paralelo (por defecto: núcleos físicos, 8 en un 5800X). `1` = entrenamiento secuencial. |
 | `--ronda <KB>` | entrenar | KB que lee cada lector antes de juntar lo aprendido (por defecto 16). |
 | `--semilla <N>` | entrenar, evaluar | Semilla fija del enjambre caótico: resultados reproducibles. |
-| `--mezcla <modo>` | entrenar (cerebro nuevo) | Cómo se combinan los componentes: `orden` (por defecto), `unica`, `concepto` o `fija`. Ver [EXPLICACION.md](EXPLICACION.md#7-la-mezcla-aprendida). |
+| `--mezcla <modo>` | entrenar (cerebro nuevo) | Cómo se combinan los componentes: `confianza` (por defecto), `orden`, `unica`, `concepto` o `fija`. Un cerebro ya entrenado conserva el modo con que se creó. Ver [EXPLICACION.md](EXPLICACION.md#7-la-mezcla-aprendida). |
 | `--mezcla-lr <x>` | entrenar (cerebro nuevo) | Tasa de aprendizaje de la mezcla (por defecto 0.005). |
 | `--muestras <N>` | evaluar | Muestras reservadas por dataset (por defecto 30). |
 | `--largo <N>` | chat, preguntar, continuar | Bytes máximos de respuesta (chat/preguntar 800, continuar 400). Termina antes si el modelo emite su fin de turno. |

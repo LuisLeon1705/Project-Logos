@@ -121,12 +121,15 @@ Modos (`--mezcla`, se elige al crear el cerebro):
 
 | Modo | Vectores de pesos | Medido a 20 MB (total / respuestas) |
 | :-- | :-- | :-- |
-| **`orden`** (por defecto) | 12: según el contexto más largo encontrado en las tablas (ninguno, 4, 7, 12, 24, 48 bytes) × dentro o fuera de una respuesta | **1.568 / 1.808** |
+| **`confianza`** (por defecto) | 60: los 12 de `orden` × cuánto fiarse del contexto más largo encontrado (visto menos de 2 veces; de 2 a 7 veces con varios o un solo byte siguiente; 8 o más con varios o uno) | **1.543 / 1.784** |
+| `orden` | 12: según el contexto más largo encontrado en las tablas (ninguno, 4, 7, 12, 24, 48 bytes) × dentro o fuera de una respuesta | 1.584 / 1.832 (1.568 / 1.808 con 2 vueltas a los datasets pequeños) |
 | `unica` | 1 para todo | 1.679 / 1.925 |
 | `concepto` | 1 por nodo conceptual (64) | (con tablas V5 a 2 MB rendía peor que `unica`) |
 | `fija` | los pesos originales escritos a mano, sin aprender | (V5 a 2 MB: 2.791 frente a 2.328 de `unica`) |
 
-`orden` gana porque la mezcla puede, por ejemplo, fiarse casi del todo de la tabla de 48 bytes cuando ese contexto existe y bajar el peso del puente o de los contextos cortos.
+`orden` gana a `unica` porque la mezcla puede, por ejemplo, fiarse casi del todo de la tabla de 48 bytes cuando ese contexto existe y bajar el peso del puente o de los contextos cortos.
+
+`confianza` añade lo que hacen los compresores PAQ: un contexto de 48 bytes visto una vez y uno visto 20 veces siempre con el mismo byte siguiente no merecen el mismo peso. Mejora en los 7 datasets (de −0.03 a −0.05 BPB; medido con la misma semilla y los mismos datos que `orden`). Sigue siendo una sola capa: solo cambia qué vector de pesos se usa.
 
 ---
 
@@ -188,9 +191,11 @@ Coste: un lector no ve sus propios cambios de tablas hasta el final de su ronda 
 | **V6, 2 MB** (`referencia_2mb.bin`) | **1.906** | **2.159** | sin duplicados |
 | **V6, 20 MB** | **1.568** | **1.808** | sin duplicados |
 | V6, 235 MB, 2 vueltas | 1.550 | 1.896 | cuentos 1.19, pero chat peor que a 20 MB por la segunda vuelta |
-| V6, 235 MB, 1 vuelta | pendiente | pendiente | |
+| **V6, 235 MB, 1 vuelta** | **1.498** | **1.785** | el mejor; código Rust peor que a 20 MB (ver abajo) |
 
 Detalle de V6 a 20 MB por dataset: alpaca-es 1.415 · alpaca-gpt4-es 1.517 · oasst1 1.661 · rust-explicado 2.212 · humaneval-rust 2.206 · tinystories-valid 1.375 · tinystories-train 1.302 (deflate: 3.8–4.8).
+
+Detalle de V6 a 235 MB con 1 vuelta: alpaca-es 1.317 · alpaca-gpt4-es 1.341 · oasst1 1.656 · rust-explicado 2.612 · humaneval-rust 2.328 · tinystories-valid 1.201 · tinystories-train 1.150. Ablación: el puente aporta +0.125 en respuestas y los horizontes de 12–48 B +0.32; el estado HDC +0.02. Las tablas de 24 B y 48 B quedan al 100 % y el puente al 98 %. El código Rust empeora respecto a 20 MB: son 0.4 MB entre 235, y en tablas llenas sus contextos compiten con los de TinyStories, que se ven muchas más veces.
 
 ---
 
