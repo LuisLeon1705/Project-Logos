@@ -21,6 +21,10 @@ Todos los datasets se convierten a dos formas:
 
 El modelo aprende también cuándo emitir `0x03`: así sabe terminar una respuesta. Mientras lee `P: …` recoge las palabras de la pregunta; desde ` R: ` hasta `0x03` está *dentro de una respuesta*, y solo ahí aprende y usa el puente (sección 6).
 
+Al generar, la respuesta termina cuando el modelo emite `0x03` o cuando escribe ` R: ` o ` P: `: eso es empezar otro turno, y el marcador no forma parte de la respuesta. Antes de este corte, el 19 % de las respuestas seguían con un « R: » y otra respuesta inventada.
+
+**Cómo se elige cada byte al generar.** Por defecto, *voraz*: el byte de mayor potencial, menos una penalización si ya siguió al mismo contexto de 12 bytes, más una pequeña interferencia de fase de las 10 cadenas (±0.35). Con `--temperatura T` mayor que 0 se elige al azar con probabilidad proporcional a exp(potencial / T); el número aleatorio sale de las fases de las cadenas, así que es determinista. Medido a 20 MB (ver sección 11): con la temperatura ajustada (≈1.5) las respuestas se llenan de bytes raros y UTF-8 roto; con la mitad, apenas cambia respecto a voraz. Por eso el valor por defecto sigue siendo voraz.
+
 Las muestras repetidas exactas se eliminan al cargar los JSON. En oasst1 cada rama de una conversación repite los turnos anteriores: el 34 % de las muestras reservadas para evaluar estaban también en el entrenamiento y la evaluación salía inflada. Tras deduplicar quedan 50 704 muestras de las 65 203.
 
 ---
@@ -122,6 +126,7 @@ Modos (`--mezcla`, se elige al crear el cerebro):
 | Modo | Vectores de pesos | Medido a 20 MB (total / respuestas) |
 | :-- | :-- | :-- |
 | **`confianza`** (por defecto) | 60: los 12 de `orden` × cuánto fiarse del contexto más largo encontrado (visto menos de 2 veces; de 2 a 7 veces con varios o un solo byte siguiente; 8 o más con varios o uno) | **1.543 / 1.784** |
+| `tramo` (probado y descartado) | 120: `confianza` × si es el primer byte de la respuesta, los bytes 1–7 o los siguientes | 1.551 / 1.789; en generación, idioma correcto 68 % frente a 80 % |
 | `orden` | 12: según el contexto más largo encontrado en las tablas (ninguno, 4, 7, 12, 24, 48 bytes) × dentro o fuera de una respuesta | 1.584 / 1.832 (1.568 / 1.808 con 2 vueltas a los datasets pequeños) |
 | `unica` | 1 para todo | 1.679 / 1.925 |
 | `concepto` | 1 por nodo conceptual (64) | (con tablas V5 a 2 MB rendía peor que `unica`) |
@@ -177,6 +182,16 @@ Coste: un lector no ve sus propios cambios de tablas hasta el final de su ronda 
 - **deflate -9** de cada muestra por separado, como referencia que no sabe nada del entrenamiento.
 - **Ablación:** se apaga cada componente y se vuelve a medir. Un Δ positivo significa que la componente aportaba.
 - **Ocupación** de cada tabla dispersa y **contextos encontrados:** qué porcentaje de los bytes de cada dataset tenía su contexto en cada tabla.
+- **Generación:** responde cada pregunta reservada (hasta 400 bytes) de forma voraz y con muestreo a la mitad de la temperatura ajustada, y compara con la respuesta real:
+  - cómo terminó: byte de fin, otro turno o límite;
+  - si está en el mismo idioma (contando palabras gramaticales en español y en inglés; esa lista solo la usa la medición);
+  - F1 de las palabras de contenido en común;
+  - trigramas de palabras repetidos;
+  - longitud.
+
+  También imprime una respuesta de ejemplo por dataset. Sirve para comparar versiones, no como nota absoluta.
+
+  Referencia con el cerebro `confianza` de 20 MB, en voraz: el 40 % termina solo (21 % con `0x03`, 19 % al empezar otro turno), el 80 % en el idioma correcto, **F1 0.017** y 0.3 % de repetición. Un F1 tan bajo significa que las respuestas casi no comparten palabras con la real: el modelo escribe frases plausibles pero de otro tema. Es lo que deben subir el modelo de palabras y los vectores de tema.
 
 ---
 

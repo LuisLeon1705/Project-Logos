@@ -38,7 +38,7 @@ Para seguir entrenando un cerebro que ya existe (más datos, otra sesión):
 | `.\logos ayuda` | Muestra la ayuda con todas las opciones. |
 | `.\logos descargar` | Descarga los datasets activos de [`datasets.json`](../datasets.json) a la caché de Hugging Face (`~\.cache\huggingface\hub`, ~2.4 GB la primera vez). Si alguno falla, lo dice. |
 | `.\logos entrenar` | Entrena con los datasets descargados. Para con Ctrl+C, `--minutos N` o `--bytes N`. Guarda cada 10 minutos y al salir. |
-| `.\logos evaluar` | Mide bits por byte (BPB) en muestras reservadas que nunca se entrenan (1 de cada 50), por dataset, con ablación por componente, ocupación de las tablas y deflate -9 como referencia. No modifica el cerebro. |
+| `.\logos evaluar` | Mide bits por byte (BPB) en muestras reservadas que nunca se entrenan (1 de cada 50), por dataset, con ablación por componente, ocupación de las tablas y deflate -9 como referencia. Después responde las preguntas reservadas y mide las respuestas (cómo terminan, idioma, palabras en común con la real, repeticiones). No modifica el cerebro. |
 | `.\logos medir` | Mide la velocidad (µs por byte de cada fase) con un cerebro nuevo. No toca el guardado. |
 | `.\logos chat` | Conversación interactiva. Escribe `/continuar <texto>` para continuar un texto libre y `salir` para terminar. |
 | `.\logos preguntar "texto"` | Hace una sola pregunta y sale. |
@@ -66,7 +66,8 @@ Para seguir entrenando un cerebro que ya existe (más datos, otra sesión):
 | `--mezcla <modo>` | entrenar (cerebro nuevo) | Cómo se combinan los componentes: `confianza` (por defecto), `orden`, `unica`, `concepto` o `fija`. Un cerebro ya entrenado conserva el modo con que se creó. Ver [EXPLICACION.md](EXPLICACION.md#7-la-mezcla-aprendida). |
 | `--mezcla-lr <x>` | entrenar (cerebro nuevo) | Tasa de aprendizaje de la mezcla (por defecto 0.005). |
 | `--muestras <N>` | evaluar | Muestras reservadas por dataset (por defecto 30). |
-| `--largo <N>` | chat, preguntar, continuar | Bytes máximos de respuesta (chat/preguntar 800, continuar 400). Termina antes si el modelo emite su fin de turno. |
+| `--largo <N>` | chat, preguntar, continuar | Bytes máximos de respuesta (chat/preguntar 800, continuar 400). Termina antes si el modelo emite su fin de turno o empieza otro (` R: ` o ` P: `). |
+| `--temperatura <x>` | chat, preguntar, continuar | 0 (por defecto) = siempre el byte más probable. Mayor que 0 = elige al azar, de forma determinista, según la probabilidad. Valores útiles: 0.5–0.8; desde ~1.5 sale texto roto. |
 | `--detalles` | chat, preguntar | Muestra qué palabras de la pregunta reconoció y cuánto pesa cada una. |
 | `--cerebro <ruta>` | todos | Archivo del cerebro (por defecto `checkpoints\logos_brain.bin`). Su progreso se guarda al lado como `<nombre>.progreso.json`. |
 | `--datasets <ruta>` | todos | Registro de datasets (por defecto `datasets.json`). |

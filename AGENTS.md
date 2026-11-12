@@ -92,6 +92,8 @@ Historia (tablas V5, cerebros de 2 MB, BPB total / en respuestas): pesos fijos 2
 - **V6** (sin duplicados): 2 MB 1.906 / 2.159; 20 MB `unica` 1.679 / 1.925; 20 MB `orden` 1.568 / 1.808 (con 2 vueltas; 1.584 / 1.832 con 1); **20 MB `confianza` 1.543 / 1.784**; 235 MB con 2 vueltas 1.550 / 1.896 (chat peor que a 20 MB por la segunda vuelta); **235 MB con 1 vuelta 1.498 / 1.785** (el mejor; rust-explicado 2.612 frente a 2.212 a 20 MB: sus contextos pierden contra TinyStories en tablas llenas).
 - `evaluar` imprime qué porcentaje de contextos encuentra cada tabla por dataset. De 20 a 235 MB subieron (alpaca-es 12 B: 63.7 % → 77.5 %): el empeoramiento del chat no era por falta de capacidad.
 - En V6 a 20 MB el puente aporta +0.09 en respuestas y los horizontes de 12–48 B +0.23.
+- **Generación** (`evaluar` la mide desde el paso 1 del plan de mejora; cerebro `confianza` de 20 MB, voraz): el 40 % de las respuestas termina sola (21 % `0x03`, 19 % al escribir ` R: `/` P: `, que ahora corta la generación), el 80 % en el idioma correcto, F1 de palabras de contenido **0.017**, repetición 0.3 %. El F1 casi nulo es el problema a resolver: frases plausibles de otro tema.
+- Probado y descartado: `MixerMode::Tramo` (vectores según el tramo de la respuesta: primer byte, 1–7, 8+): 1.551 / 1.789 e idioma correcto 68 %. Muestreo con la temperatura ajustada (≈1.5): bytes raros y UTF-8 roto, F1 0.007; a la mitad, F1 0.021 e idioma 76 % (sin ventaja clara). Generación voraz por defecto; `--temperatura` queda como opción.
 7. GPU: diseño en otra rama (`docs/gpu-kernels.md`), hecho para las tablas densas V5; habría que adaptarlo a las tablas dispersas. Un solo flujo no rinde en GPU por la dependencia byte a byte.
 
 ## 6. Prohibido reintroducir

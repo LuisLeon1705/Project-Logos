@@ -62,6 +62,8 @@ OPCIONES
   --mezcla-lr <x>           Tasa de aprendizaje de la mezcla (por defecto 0.005)
   --largo <N>               Bytes máximos por respuesta (chat/preguntar: 800, continuar: 400).
                             La respuesta termina antes si el modelo emite su fin de turno.
+  --temperatura <x>         Al generar: 0 = siempre el byte más probable (por defecto); mayor
+                            que 0 = elige al azar (determinista) según la probabilidad
   --detalles                En chat/preguntar muestra qué palabras reconoció
   --cerebro <ruta>          Archivo del cerebro (por defecto checkpoints/logos_brain.bin)
   --datasets <ruta>         Registro de datasets (por defecto datasets.json)
@@ -93,6 +95,7 @@ struct Cli {
     ronda_kb: Option<usize>,
     mezcla: Option<hdc_memory::MixerMode>,
     mezcla_lr: Option<f32>,
+    temperatura: Option<f32>,
     largo: Option<usize>,
     detalles: bool,
     cerebro: Option<PathBuf>,
@@ -140,6 +143,7 @@ fn parse_cli() -> Result<Cli> {
                         .with_context(|| format!("Modo de mezcla desconocido: {}", v))?,
                 );
             }
+            "--temperatura" => cli.temperatura = Some(value(&mut i, a)?.parse().context("--temperatura")?),
             "--mezcla-lr" => cli.mezcla_lr = Some(value(&mut i, a)?.parse().context("--mezcla-lr")?),
             "--largo" => cli.largo = Some(value(&mut i, a)?.parse().context("--largo")?),
             "--detalles" => cli.detalles = true,
@@ -262,7 +266,9 @@ fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
         Some(seed) => ChaosEngine::with_seed(seed as u128),
         None => ChaosEngine::new(),
     };
-    Ok(LogosTrainer::new(trainer_config(cli), memory, chaos))
+    let mut trainer = LogosTrainer::new(trainer_config(cli), memory, chaos);
+    trainer.sample_temperature = cli.temperatura.unwrap_or(0.0);
+    Ok(trainer)
 }
 
 /// Builds a trainer with the saved brain; fails with a clear message if there is none.

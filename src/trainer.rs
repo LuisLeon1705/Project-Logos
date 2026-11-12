@@ -104,6 +104,8 @@ pub struct LogosTrainer {
     pub ema_accuracy: f32,
     /// When `Some`, `step_mirror_cycle` accumulates per-phase timings.
     pub timing: Option<StepTiming>,
+    /// Generation temperature over the potentials: 0 = greedy (always the strongest byte).
+    pub sample_temperature: f32,
 }
 
 /// Small piece of `HdcMemory` state that generation temporarily modifies.
@@ -112,6 +114,17 @@ struct GenerationSnapshot {
     brace_depth: i32,
     paren_depth: i32,
     bracket_depth: i32,
+}
+
+/// Why [`LogosTrainer::generate_bytes`] stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The model emitted the end-of-sample byte.
+    EndByte,
+    /// The model started another turn (` R: ` or ` P: `).
+    Marker,
+    /// The length limit was reached.
+    Length,
 }
 
 impl LogosTrainer {
@@ -126,6 +139,7 @@ impl LogosTrainer {
             ema_sync: 0.20,
             ema_accuracy: 0.10,
             timing: None,
+            sample_temperature: 0.0,
         }
     }
 
@@ -852,7 +866,75 @@ impl LogosTrainer {
         println!(
             "  Nota: los nodos conceptuales no tienen camino directo a la salida; solo influyen a través\n  del campo inercial que alimenta el estado 'hdc'. 'sin hdc' cubre los dos."
         );
+        let names: Vec<String> = sources.iter().map(|ws| ws.source.name.clone()).collect();
+        self.generation_report(&names, &report, temps[0] as f32);
         Ok(())
+    }
+
+    /// Answers every held-out question with several decodings and measures the answers
+    /// against the real ones (see [`GenAcc`]).
+    fn generation_report(&mut self, names: &[String], report: &[Vec<String>], fitted_temp: f32) {
+        let saved_temp = self.sample_temperature;
+        println!("\n  GENERACIÓN: respuestas a las preguntas reservadas (hasta {} bytes cada una)", GEN_EVAL_LEN);
+        println!("  fin = cómo terminó (byte de fin / empezó otro turno ' R: ' o ' P: ' / llegó al límite);");
+        println!("  idioma = mismo idioma que la respuesta real; F1 = palabras de contenido en común con ella;");
+        println!("  repet. = trigramas de palabras repetidos dentro de la respuesta. Compara versiones, no es nota absoluta.");
+        println!(
+            "  {:<22} {:>4} {:>6} {:>6} {:>6} {:>7} {:>6} {:>7} {:>6}",
+            "decodificación", "n", "0x03", "turno", "límite", "idioma", "F1", "repet.", "bytes"
+        );
+        let mut examples: Vec<String> = Vec::new();
+        for &factor in GEN_EVAL_FACTORS.iter() {
+            self.sample_temperature = factor * fitted_temp;
+            let label = if factor == 0.0 {
+                "voraz".to_string()
+            } else {
+                format!("muestreo T={:.2} (×{:.1})", factor * fitted_temp, factor)
+            };
+            let mut acc = GenAcc::default();
+            for (si, samples) in report.iter().enumerate() {
+                let mut first = true;
+                for sample in samples {
+                    let Some(idx) = sample.find(" R: ") else { continue };
+                    let question = sample[..idx].trim_start_matches("P: ").to_string();
+                    let reference = sample[idx + 4..].trim_end_matches(char::from(END_OF_SAMPLE));
+                    self.read_input(&format!("P: {} R: ", question));
+                    let (bytes, reason) = self.generate_bytes(Some(&question), GEN_EVAL_LEN, true);
+                    let answer = String::from_utf8_lossy(&bytes).into_owned();
+                    acc.add(&answer, reference, reason);
+                    if first {
+                        first = false;
+                        let short: String = answer.trim().chars().take(150).collect();
+                        let q: String = question.chars().take(70).collect();
+                        examples.push(format!("  [{}] {} | {}\n      → {}", label, names[si], q, short.replace('\n', " ")));
+                    }
+                }
+            }
+            if acc.n == 0 {
+                println!("  (ningún dataset de conversación entre los evaluados)");
+                break;
+            }
+            let pct = |x: u64| 100.0 * x as f64 / acc.n as f64;
+            println!(
+                "  {:<22} {:>4} {:>5.0}% {:>5.0}% {:>5.0}% {:>6.0}% {:>6.3} {:>6.1}% {:>6.0}",
+                label,
+                acc.n,
+                pct(acc.end_byte),
+                pct(acc.marker),
+                pct(acc.length),
+                100.0 * acc.lang_ok as f64 / acc.lang_n.max(1) as f64,
+                acc.f1_sum / acc.n as f64,
+                100.0 * acc.rep_sum / acc.n as f64,
+                acc.len_sum as f64 / acc.n as f64
+            );
+        }
+        if !examples.is_empty() {
+            println!("\n  Ejemplos (primera pregunta reservada de cada dataset):");
+            for e in &examples {
+                println!("{}", e);
+            }
+        }
+        self.sample_temperature = saved_temp;
     }
 
     /// Reads one held-out sample byte by byte. Before each byte, `f` receives the swarm's
@@ -970,6 +1052,24 @@ impl LogosTrainer {
     /// Stops early when the model itself emits the end-of-sample byte (if `stop_at_end`).
     /// `prompt_text` (if any) adds an intent hypervector to the anchor that steers generation.
     pub fn generate(&mut self, prompt_text: Option<&str>, max_len: usize, stop_at_end: bool) -> String {
+        let (bytes, _) = self.generate_bytes(prompt_text, max_len, stop_at_end);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Like [`Self::generate`], returning the raw bytes and why generation stopped.
+    ///
+    /// Each byte: the learned potentials, minus the anti-loop penalty, plus the 10-chain phase
+    /// interference. With `sample_temperature` 0 the strongest wins (greedy); above 0 a byte is
+    /// drawn with probability proportional to exp(wave / T), the uniform number coming from the
+    /// chains' phases (deterministic, no `rand`). With `stop_at_end`, generation also ends when
+    /// the model writes a protocol marker (` R: ` or ` P: `, i.e. it starts another turn): the
+    /// marker is not part of the answer.
+    pub fn generate_bytes(
+        &mut self,
+        prompt_text: Option<&str>,
+        max_len: usize,
+        stop_at_end: bool,
+    ) -> (Vec<u8>, StopReason) {
         let snapshot = GenerationSnapshot {
             conv_history: self.memory.conv_history,
             brace_depth: self.memory.brace_depth,
@@ -984,11 +1084,15 @@ impl LogosTrainer {
         }
 
         let mut out_bytes: Vec<u8> = Vec::with_capacity(max_len);
+        let mut reason = StopReason::Length;
         let mut probe_history = self.memory.history;
         let mut probe_state = self.memory.active_context.clone();
         let mut probe_ngram = self.memory.ngram_trace.clone();
         let mut recent_dodecagrams: Vec<(usize, u8)> = Vec::with_capacity(max_len);
         let concept_seed = self.memory.history.iter().map(|&b| b as usize).sum::<usize>();
+        let temperature = self.sample_temperature;
+        let mut stream_hash = 0xCBF2_9CE4_8422_2325u64;
+        let mut waves = [f32::NEG_INFINITY; BYTE_VOCAB];
 
         for step in 0..max_len {
             let potentials =
@@ -998,11 +1102,6 @@ impl LogosTrainer {
                 crate::context_tables::context_key(&probe_history, 0x0C00_0000_0000_000C) as usize;
             let prev_b = probe_history[HISTORY_LEN - 1];
 
-            let mut best_b = b' ';
-            let mut runner_up_b = b' ';
-            let mut best_score = f32::NEG_INFINITY;
-            let mut second_score = f32::NEG_INFINITY;
-
             // Anti-loop penalty, relative to the scale of the potentials so it works whatever
             // the learned mixing weights are: half the gap between the best and the mean
             // candidate, once per earlier time this byte followed the same 12-byte context.
@@ -1010,8 +1109,11 @@ impl LogosTrainer {
             let mean_p = potentials.iter().sum::<f32>() / BYTE_VOCAB as f32;
             let repeat_penalty = 0.5 * (max_p - mean_p).max(1e-3);
 
+            let mut best_b = b' ';
+            let mut best_score = f32::NEG_INFINITY;
             for (b, &base_p) in potentials.iter().enumerate() {
                 let cand = b as u8;
+                waves[b] = f32::NEG_INFINITY;
                 // Printable ASCII, newline, UTF-8 bytes and the end-of-sample byte are allowed
                 if cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE {
                     continue;
@@ -1031,27 +1133,47 @@ impl LogosTrainer {
                         as f32)
                         * 0.035;
                 }
+                waves[b] = wave;
                 if wave > best_score {
-                    second_score = best_score;
-                    runner_up_b = best_b;
                     best_score = wave;
                     best_b = cand;
-                } else if wave > second_score {
-                    second_score = wave;
-                    runner_up_b = cand;
                 }
             }
 
-            // NO-DROP LAW: the runner-up trajectory is absorbed, never discarded.
+            let chosen = if temperature > 0.0 {
+                let u = self.chaos_uniform(step as u64, stream_hash);
+                sample_from_waves(&waves, best_score, temperature, u)
+            } else {
+                best_b
+            };
+
+            // NO-DROP LAW: the strongest candidate that was not emitted is absorbed.
+            let mut runner_up_b = b' ';
+            let mut runner_score = f32::NEG_INFINITY;
+            for (b, &w) in waves.iter().enumerate() {
+                if b as u8 != chosen && w > runner_score {
+                    runner_score = w;
+                    runner_up_b = b as u8;
+                }
+            }
             self.memory.absorb_discarded_byte(runner_up_b, 0.0015);
 
-            if best_b == END_OF_SAMPLE && stop_at_end {
+            if chosen == END_OF_SAMPLE && stop_at_end {
+                reason = StopReason::EndByte;
                 break;
             }
+            let best_b = chosen;
             self.memory.update_delimiter_depth(best_b);
             self.memory.advance_generation_cursor(best_b);
             out_bytes.push(best_b);
+            stream_hash = (stream_hash ^ best_b as u64).wrapping_mul(0x0000_0100_0000_01B3);
             recent_dodecagrams.push((dodeca_bucket, best_b));
+
+            if stop_at_end && ends_with_protocol_marker(&out_bytes) {
+                out_bytes.truncate(out_bytes.len() - 4);
+                reason = StopReason::Marker;
+                break;
+            }
 
             let byte_hv = &self.memory.byte_basis[best_b as usize];
             let prev_hv = &self.memory.byte_basis[prev_b as usize];
@@ -1076,7 +1198,18 @@ impl LogosTrainer {
         self.memory.paren_depth = snapshot.paren_depth;
         self.memory.bracket_depth = snapshot.bracket_depth;
 
-        String::from_utf8_lossy(&out_bytes).into_owned()
+        (out_bytes, reason)
+    }
+
+    /// Uniform number in [0, 1) from the phases of the 10 chains, the step and the bytes
+    /// generated so far (deterministic: same seed and prompt, same answer).
+    fn chaos_uniform(&self, step: u64, stream_hash: u64) -> f64 {
+        let mut z = stream_hash ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for ch in self.chaos.chains.iter() {
+            z ^= ch.phase_angle.to_bits();
+            z = splitmix64(z);
+        }
+        (z >> 11) as f64 / (1u64 << 53) as f64
     }
 
     /// Answers a question: reads `P: <pregunta> R: ` and generates until the model ends the turn.
@@ -1406,4 +1539,134 @@ fn visible(bytes: &[u8]) -> String {
             c => c,
         })
         .collect()
+}
+
+/// Longest answer generated per held-out question in `evaluar`.
+const GEN_EVAL_LEN: usize = 400;
+/// Decodings compared in `evaluar`: 0 = greedy, otherwise a multiple of the fitted temperature.
+/// At 1.0 the answers fill with rare bytes and broken UTF-8 (measured: 0.007 F1 vs 0.017
+/// greedy), so it is not compared any more.
+const GEN_EVAL_FACTORS: [f32; 2] = [0.0, 0.5];
+
+/// True when `out` ends with a protocol marker that starts another turn: ` R: ` or ` P: `
+/// (also after a newline).
+fn ends_with_protocol_marker(out: &[u8]) -> bool {
+    let n = out.len();
+    n >= 4
+        && (out[n - 3..] == *b"R: " || out[n - 3..] == *b"P: ")
+        && (out[n - 4] == b' ' || out[n - 4] == b'\n')
+}
+
+/// Draws a byte with probability proportional to exp((wave - max) / temperature).
+fn sample_from_waves(waves: &[f32; BYTE_VOCAB], max: f32, temperature: f32, u: f64) -> u8 {
+    let mut weights = [0.0f64; BYTE_VOCAB];
+    let mut total = 0.0f64;
+    for (w, &v) in weights.iter_mut().zip(waves.iter()) {
+        if v.is_finite() {
+            *w = (((v - max) / temperature) as f64).exp();
+            total += *w;
+        }
+    }
+    let mut target = u * total;
+    let mut last = 0u8;
+    for (b, &w) in weights.iter().enumerate() {
+        if w > 0.0 {
+            last = b as u8;
+            if target < w {
+                return b as u8;
+            }
+            target -= w;
+        }
+    }
+    last
+}
+
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Function words used only to measure generated answers in `evaluar` (language guess and
+/// leaving them out of the content-word overlap). Generation never reads this list.
+const EVAL_ES_WORDS: &[&str] = &[
+    "el", "la", "los", "las", "de", "que", "y", "en", "un", "una", "es", "por", "para", "con",
+    "se", "del", "al", "como", "más", "su", "lo", "sus", "pero", "este", "esta",
+];
+const EVAL_EN_WORDS: &[&str] = &[
+    "the", "of", "and", "to", "in", "is", "that", "it", "for", "with", "as", "are", "on", "this",
+    "be", "you", "was", "by", "or", "not", "can", "your", "have", "from", "an",
+];
+
+fn eval_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect()
+}
+
+/// `Some(true)` = Spanish, `Some(false)` = English, `None` = cannot tell.
+fn guess_spanish(words: &[String]) -> Option<bool> {
+    let es = words.iter().filter(|w| EVAL_ES_WORDS.contains(&w.as_str())).count();
+    let en = words.iter().filter(|w| EVAL_EN_WORDS.contains(&w.as_str())).count();
+    if es == en { None } else { Some(es > en) }
+}
+
+fn content_words(words: &[String]) -> std::collections::HashSet<&str> {
+    words
+        .iter()
+        .filter(|w| {
+            w.chars().count() >= 4
+                && !EVAL_ES_WORDS.contains(&w.as_str())
+                && !EVAL_EN_WORDS.contains(&w.as_str())
+        })
+        .map(|w| w.as_str())
+        .collect()
+}
+
+/// Measures of generated answers against the real held-out answers.
+#[derive(Default)]
+struct GenAcc {
+    n: u64,
+    end_byte: u64,
+    marker: u64,
+    length: u64,
+    lang_n: u64,
+    lang_ok: u64,
+    f1_sum: f64,
+    rep_sum: f64,
+    len_sum: u64,
+}
+
+impl GenAcc {
+    fn add(&mut self, answer: &str, reference: &str, reason: StopReason) {
+        self.n += 1;
+        match reason {
+            StopReason::EndByte => self.end_byte += 1,
+            StopReason::Marker => self.marker += 1,
+            StopReason::Length => self.length += 1,
+        }
+        self.len_sum += answer.len() as u64;
+        let gen_words = eval_words(answer);
+        let ref_words = eval_words(reference);
+        if let Some(ref_es) = guess_spanish(&ref_words) {
+            self.lang_n += 1;
+            self.lang_ok += (guess_spanish(&gen_words) == Some(ref_es)) as u64;
+        }
+        let g = content_words(&gen_words);
+        let r = content_words(&ref_words);
+        let common = g.intersection(&r).count() as f64;
+        if common > 0.0 {
+            let p = common / g.len() as f64;
+            let rc = common / r.len() as f64;
+            self.f1_sum += 2.0 * p * rc / (p + rc);
+        }
+        if gen_words.len() >= 3 {
+            let trigrams: Vec<&[String]> = gen_words.windows(3).collect();
+            let mut seen = std::collections::HashSet::new();
+            let repeated = trigrams.iter().filter(|t| !seen.insert(**t)).count();
+            self.rep_sum += repeated as f64 / trigrams.len() as f64;
+        }
+    }
 }
