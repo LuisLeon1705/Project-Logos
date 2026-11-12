@@ -31,7 +31,7 @@ Núcleo experimental en **Rust (edición 2024)** que aprende a leer y escribir t
 ## Estado actual (noviembre de 2026)
 
 - **Formato `LOGOS_V6`:** tablas de contexto dispersas de 4 GB con huella y admisión TinyLFU, puente exacto por palabra y mezcla aprendida por orden de contexto.
-- **Medido** (semilla 1, 30 muestras reservadas por dataset, sin duplicados): **1.906 bits/byte con 2 MB** y **1.568 con 20 MB**, frente a 4.18 de deflate -9. El cerebro de 235 MB está pendiente de entrenar y medir.
+- **Medido** (semilla 1, 30 muestras reservadas por dataset, sin duplicados): **1.906 bits/byte con 2 MB**, **1.568 con 20 MB** y **1.550 con 235 MB**, frente a 4.18 de deflate -9. Los 235 MB se entrenaron con 2 vueltas a los datos de chat, lo que empeoró las respuestas; ahora el valor por defecto es 1 vuelta y falta volver a medir.
 - **Velocidad:** ~121 µs/byte con un lector; 25 000–35 000 B/s con 8 lectores. Usa ~4.5 GB de RAM al entrenar.
 
 ## Datasets

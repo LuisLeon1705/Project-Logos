@@ -130,6 +130,9 @@ pub struct ComponentScores {
     /// Mixing vector for [`MixerMode::Orden`]: 2 x (longest order found: 0 = none, 1 = 4 B,
     /// 2 = 7 B, 3 = 12 B, 4 = 24 B, 5 = 48 B) + (1 inside an answer).
     pub order_set: usize,
+    /// Whether each sparse table had the current context: 4, 7, 12, 24, 48 B and the bridge
+    /// (diagnostics in `evaluar`).
+    pub hits: [bool; 6],
 }
 
 /// Initial value of the raw-prompt fallback hash (FNV-1a offset basis).
@@ -859,6 +862,7 @@ impl HdcMemory {
             Vec::new()
         };
         let mut bridge_hit = false;
+        let mut hits6 = [hits[0], hits[1], hits[2], hits[3], hits[4], false];
         if !weights.is_empty() {
             let ctx = Self::bridge_context_hash(history);
             let mut mix = [0.0f32; BYTE_VOCAB];
@@ -870,6 +874,7 @@ impl HdcMemory {
             }
             if weight_hit > 0.0 {
                 bridge_hit = true;
+                hits6[5] = true;
                 for b in 0..BYTE_VOCAB {
                     c[8][b] = (mix[b] / weight_hit).max(1e-12).ln();
                 }
@@ -903,7 +908,7 @@ impl HdcMemory {
             };
             c[10][b] = (self.empirical_byte_dist[b] * 3.6).min(0.90);
         }
-        ComponentScores { c, order_set }
+        ComponentScores { c, order_set, hits: hits6 }
     }
 
     /// Combines component scores with a weight vector into 256 byte potentials.

@@ -159,7 +159,8 @@ Coste: un lector no ve sus propios cambios de tablas hasta el final de su ronda 
 
 ## 10. Cómo se reparten los datos
 
-- `datasets.json` define cada dataset con su `peso` (muestras por turno de mezcla) y `max_vueltas` (cuántas veces como máximo se recorre; por defecto 2).
+- `datasets.json` define cada dataset con su `peso` (muestras por turno de mezcla) y `max_vueltas` (cuántas veces como máximo se recorre; por defecto **1**).
+- **Por qué una sola vuelta:** la segunda no enseña ningún contexto nuevo, solo duplica los conteos. El modelo se vuelve más seguro sin saber más y falla con más confianza en texto nuevo. Medido con alpaca-es sola: 1.368 BPB tras una vuelta y 1.508 tras dos, con los mismos contextos encontrados (69 % de los de 12 bytes) y la temperatura de 1.60 a 2.04.
 - Con `--bytes` o `--minutos`, cada dataset con límite **reparte sus bytes a lo largo de toda la sesión** en vez de gastarlos al principio. Así la mezcla es la misma del primer byte al último. Sin esto, los datasets pequeños desaparecían a mitad y el cerebro los olvidaba (rust-explicado pasó de 2.8 a 5.2 BPB).
 - 1 de cada 50 muestras de cada dataset (`HOLDOUT_EVERY`) se reserva para `evaluar` y nunca se entrena.
 
@@ -172,7 +173,7 @@ Coste: un lector no ve sus propios cambios de tablas hasta el final de su ronda 
 - **BPB (bits por byte):** cuántos bits haría falta para codificar cada byte real con la probabilidad que le dio el modelo. 8 = no sabe nada; menos es mejor. Las probabilidades salen de un softmax de los potenciales con una **temperatura** ajustada en otra mitad de las muestras reservadas. Una temperatura muy alta indica un modelo muy confiado y muy equivocado: el V4 llegó a 30.
 - **deflate -9** de cada muestra por separado, como referencia que no sabe nada del entrenamiento.
 - **Ablación:** se apaga cada componente y se vuelve a medir. Un Δ positivo significa que la componente aportaba.
-- **Ocupación** de cada tabla dispersa.
+- **Ocupación** de cada tabla dispersa y **contextos encontrados:** qué porcentaje de los bytes de cada dataset tenía su contexto en cada tabla.
 
 ---
 
@@ -186,7 +187,8 @@ Coste: un lector no ve sus propios cambios de tablas hasta el final de su ronda 
 | V5, 20 MB | 2.162 | 2.489 | oasst1 con duplicados (inflado) |
 | **V6, 2 MB** (`referencia_2mb.bin`) | **1.906** | **2.159** | sin duplicados |
 | **V6, 20 MB** | **1.568** | **1.808** | sin duplicados |
-| V6, 235 MB | pendiente | pendiente | |
+| V6, 235 MB, 2 vueltas | 1.550 | 1.896 | cuentos 1.19, pero chat peor que a 20 MB por la segunda vuelta |
+| V6, 235 MB, 1 vuelta | pendiente | pendiente | |
 
 Detalle de V6 a 20 MB por dataset: alpaca-es 1.415 · alpaca-gpt4-es 1.517 · oasst1 1.661 · rust-explicado 2.212 · humaneval-rust 2.206 · tinystories-valid 1.375 · tinystories-train 1.302 (deflate: 3.8–4.8).
 

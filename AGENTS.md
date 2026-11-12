@@ -56,7 +56,7 @@ El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~4.1 GB; los V2
 - Los datasets están en `datasets.json` (repo, archivo, formato, grupo, peso, max_vueltas). [`src/datasets.rs`](src/datasets.rs) los descarga con `hf-hub` y los lee en streaming. Los errores de descarga se informan, no se tragan, y **no hay corpus de respaldo embebido**: sin datos, `entrenar` falla con un mensaje.
 - 1 de cada 50 muestras de cada dataset (`HOLDOUT_EVERY`) se reserva para `logos evaluar` y nunca se entrena. Las muestras repetidas exactas de los JSON se eliminan al cargar (`dedup_samples`): el 34 % de las reservadas de oasst1 estaban también en entrenamiento.
 - `checkpoints/progreso.json` guarda cuántas muestras se consumieron de cada dataset para reanudar.
-- `max_vueltas` (por defecto 2) limita cuántas veces se recorre cada dataset. Con `--bytes` o `--minutos`, cada dataset reparte sus bytes permitidos a lo largo de toda la sesión (`MixCursor::ahead_of_pace`), así la mezcla es la misma del primer byte al último. Gastarlos al principio hacía que los datasets pequeños desaparecieran a mitad y el cerebro los olvidara.
+- `max_vueltas` (por defecto **1**) limita cuántas veces se recorre cada dataset. Una segunda vuelta empeora: alpaca-es sola da 1.368 BPB tras una vuelta y 1.508 tras dos (mismos contextos encontrados; solo se duplican los conteos y el modelo se vuelve más confiado, temperatura 1.60 → 2.04). Con `--bytes` o `--minutos`, cada dataset reparte sus bytes permitidos a lo largo de toda la sesión (`MixCursor::ahead_of_pace`), así la mezcla es la misma del primer byte al último. Gastarlos al principio hacía que los datasets pequeños desaparecieran a mitad y el cerebro los olvidara.
 - CLI en español: `descargar`, `entrenar`, `evaluar`, `medir`, `chat`, `preguntar`, `continuar`, `estado`, `ayuda` (ver `src/main.rs`).
 - `checkpoints/referencia_2mb.bin`: cerebro V6 de 2 MB (semilla 1, 8 lectores, mezcla `orden`; 1.906 BPB) para comparar cambios con `logos evaluar --semilla 1 --muestras 30 --cerebro checkpoints/referencia_2mb.bin`. Para cambios que afecten a la escala, comparar también a 20 MB (unos 13 min).
 - Documentación para usuarios: `docs/COMANDOS.md`, `docs/EXPLICACION.md`, `docs/POTENCIAL.md`. Mantenerlas al día con cada cambio medido.
@@ -76,7 +76,7 @@ Historia (tablas V5, cerebros de 2 MB, BPB total / en respuestas): pesos fijos 2
 1. Medir siempre con `logos evaluar` (BPB y ablación) antes y después de cada cambio; conservar solo lo que mejore.
 2. La mezcla por concepto podría ganar con mucho más entrenamiento (más ejemplos por vector); volver a medirla a 50–100 MB.
 3. Probar `BRIDGE_CONTEXT_BYTES` (2–4) midiendo con datos reservados.
-4. **Capacidad de las tablas (resuelto en V6, vigilar):** con 20 MB, la tabla de 48 B está al 57 % y el puente al 46 % (`evaluar` imprime la ocupación). Si a 235 MB o más se llenan y el BPB deja de bajar, subir `SPARSE_BUDGET_MIB` (la máquina tiene 48 GB).
+4. **Capacidad de las tablas (resuelto en V6, vigilar):** con 20 MB, la tabla de 48 B está al 57 % y el puente al 46 %; con 235 MB, 24 B, 48 B y puente al ~100 % (`evaluar` imprime la ocupación y los contextos encontrados). Si a 235 MB o más se llenan y el BPB deja de bajar, subir `SPARSE_BUDGET_MIB` (la máquina tiene 48 GB).
 5. Lo que más pesa ahora (~121 µs/byte con un lector): el enjambre (~67 µs, de ellos ~20 la proyección) y la lectura con los 64 nodos (~42 µs). La plasticidad sube a ~7 µs por los accesos aleatorios a 4 GB.
 6. Entrenamiento con varios lectores (`train_parallel`):
    - Las tablas de contexto se comparten (`Arc`) en solo lectura durante la ronda. Cada lector escribe sus cambios en un `TableLog`, que `ContextTables::apply_logs` aplica en orden de lector, con un hilo por tabla (determinista).
@@ -88,7 +88,8 @@ Historia (tablas V5, cerebros de 2 MB, BPB total / en respuestas): pesos fijos 2
 - V4, 235 MB: 3.523 / 3.775.
 - V5, 235 MB: 2.725 / 3.395, y 2.222 / 2.644 tras corregir la fusión.
 - V5, 20 MB: 2.162 / 2.489 (oasst1 con duplicados).
-- **V6** (sin duplicados): 2 MB 1.906 / 2.159; 20 MB `unica` 1.679 / 1.925; **20 MB `orden` 1.568 / 1.808**.
+- **V6** (sin duplicados): 2 MB 1.906 / 2.159; 20 MB `unica` 1.679 / 1.925; **20 MB `orden` 1.568 / 1.808**; 235 MB con 2 vueltas 1.550 / 1.896 (cuentos mejor, chat peor que a 20 MB por la segunda vuelta; con `max_vueltas` 1 está pendiente de medir).
+- `evaluar` imprime qué porcentaje de contextos encuentra cada tabla por dataset. De 20 a 235 MB subieron (alpaca-es 12 B: 63.7 % → 77.5 %): el empeoramiento del chat no era por falta de capacidad.
 - En V6 a 20 MB el puente aporta +0.09 en respuestas y los horizontes de 12–48 B +0.23.
 7. GPU: diseño en otra rama (`docs/gpu-kernels.md`), hecho para las tablas densas V5; habría que adaptarlo a las tablas dispersas. Un solo flujo no rinde en GPU por la dependencia byte a byte.
 

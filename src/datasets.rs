@@ -90,13 +90,15 @@ pub struct DatasetSpec {
     #[serde(default)]
     pub tamano_mb: Option<f64>,
     /// Maximum passes over the file during training (0 = no limit). Without a limit the small
-    /// datasets were read 200+ times in a 235 MB run (measured) and got memorized.
+    /// datasets were read 200+ times in a 235 MB run (measured) and got memorized. A second
+    /// pass already hurts: alpaca-es alone, held-out BPB 1.368 after one pass and 1.508 after
+    /// two (same contexts found, only the counts doubled: the model got overconfident).
     #[serde(default = "default_vueltas")]
     pub max_vueltas: u64,
 }
 
 fn default_vueltas() -> u64 {
-    2
+    1
 }
 
 fn default_true() -> bool {

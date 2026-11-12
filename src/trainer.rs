@@ -705,7 +705,7 @@ impl LogosTrainer {
                 if budget == 0 {
                     break;
                 }
-                self.walk_sample(sample, |_, pots, target, _| {
+                self.walk_sample(sample, |_, pots, target, _, _| {
                     if budget > 0 {
                         for (k, p) in pots.iter().enumerate() {
                             stored[k].push((*p, target));
@@ -731,12 +731,19 @@ impl LogosTrainer {
             "dataset", "bytes", "BPB", "BPB gzip", "argmax", "enjambre", "constante"
         );
         let mut grand = EvalAcc::new(n_cfg);
+        // Per dataset: bytes where each sparse table had the context (4..48 B over all bytes,
+        // bridge over answer bytes).
+        let mut found: Vec<(String, [u64; 6], u64, u64)> = Vec::new();
         for (si, ws) in sources.iter().enumerate() {
             let mut acc = EvalAcc::new(n_cfg);
+            let mut hit_counts = [0u64; 6];
             let constant_byte = argmax(&self.memory.empirical_byte_dist);
             for sample in &report[si] {
-                self.walk_sample(sample, |predicted, pots, target, in_answer| {
+                self.walk_sample(sample, |predicted, pots, target, in_answer, hits| {
                     acc.bytes += 1;
+                    for (h, &x) in hit_counts.iter_mut().zip(hits.iter()) {
+                        *h += x as u64;
+                    }
                     acc.swarm_hits += (predicted == target) as u64;
                     acc.constant_hits += (constant_byte == target) as u64;
                     if in_answer {
@@ -764,6 +771,7 @@ impl LogosTrainer {
                 acc.pct(acc.swarm_hits),
                 acc.pct(acc.constant_hits)
             );
+            found.push((ws.source.name.clone(), hit_counts, acc.bytes, acc.answer_bytes));
             grand.add(&acc);
         }
         println!("------------------------------------------------------------------------------------------");
@@ -777,6 +785,25 @@ impl LogosTrainer {
             grand.pct(grand.swarm_hits),
             grand.pct(grand.constant_hits)
         );
+
+        println!("\n  CONTEXTOS ENCONTRADOS en las tablas (% de bytes; el puente, % de bytes de respuesta)");
+        println!(
+            "  {:<18} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7}",
+            "dataset", "4B", "7B", "12B", "24B", "48B", "puente"
+        );
+        for (name, h, bytes, answer) in &found {
+            let pct = |x: u64, n: u64| 100.0 * x as f64 / n.max(1) as f64;
+            println!(
+                "  {:<18} {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>6.1}%",
+                name,
+                pct(h[0], *bytes),
+                pct(h[1], *bytes),
+                pct(h[2], *bytes),
+                pct(h[3], *bytes),
+                pct(h[4], *bytes),
+                pct(h[5], *answer)
+            );
+        }
 
         println!("\n  ABLACIÓN (mismo cerebro, se apaga un componente al predecir; BPB total y en respuestas)");
         println!(
@@ -833,7 +860,7 @@ impl LogosTrainer {
     /// the byte belongs to an answer (`R: ...`).
     fn walk_sample<F>(&mut self, sample: &str, mut f: F)
     where
-        F: FnMut(u8, &[[f32; BYTE_VOCAB]], u8, bool),
+        F: FnMut(u8, &[[f32; BYTE_VOCAB]], u8, bool, [bool; 6]),
     {
         self.memory.reset_stream_state();
         self.memory.read_byte(END_OF_SAMPLE);
@@ -854,7 +881,7 @@ impl LogosTrainer {
                 pots[k] = HdcMemory::mix_components(&scores, &w);
             }
             let predicted = self.chaos.step_and_collapse(prev, &mut self.memory).emitted_byte;
-            f(predicted, &pots, target, in_answer);
+            f(predicted, &pots, target, in_answer, scores.hits);
             self.memory.read_byte(target);
         }
     }
