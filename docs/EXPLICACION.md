@@ -80,18 +80,20 @@ Las tablas anteriores (V5) eran densas: cada fila guardaba 256 números (1 KB), 
 
 ### Cómo son ahora
 
-| Contexto | Estructura | Bytes siguientes por contexto | Capacidad (4 GB) |
+| Contexto | Estructura | Bytes siguientes por contexto | Capacidad (8.2 GiB en total) |
 | :-- | :-- | :-- | --: |
 | 1 byte | densa y exacta, 256 filas | los 256 | 256 |
 | 2 bytes | densa y exacta, 65 536 filas | los 256 | 65 536 |
-| 4 bytes | dispersa, cubetas de 64 B, 2 por conjunto | 20 | 4.1 M |
-| 7 bytes | dispersa, cubetas de 32 B, 2 por línea de caché | 9 | 32.5 M |
-| 12 bytes | dispersa, cubetas de 16 B, 4 por línea de caché | 4 | 55.3 M |
-| 24 bytes | igual | 4 | 47.4 M |
-| 48 bytes | igual | 4 | 31.6 M |
-| puente (palabra + 3 bytes) | igual | 4 | 31.6 M |
-| `pal2` (2 palabras + palabra a medias) | como 7 bytes, 512 MB | 9 | 16.3 M |
-| `palP` (palabra rara de la pregunta + última palabra + palabra a medias) | como 7 bytes, 512 MB | 9 | 16.3 M |
+| 4 bytes | dispersa, cubetas de 64 B, 2 por conjunto, 128 MiB | 20 | 2.0 M |
+| 7 bytes | dispersa, cubetas de 32 B, 2 por línea de caché, 512 MiB | 9 | 16.3 M |
+| 12 bytes | dispersa, cubetas de 16 B, 4 por línea de caché, 1.5 GiB | 4 | 94.8 M |
+| 24 bytes | igual, 1.5 GiB | 4 | 94.8 M |
+| 48 bytes | igual, 1.5 GiB | 4 | 94.8 M |
+| puente (palabra + 3 bytes) | igual, 1 GiB | 4 | 63.2 M |
+| `pal2` (2 palabras + palabra a medias) | como 7 bytes, 1 GiB | 9 | 32.5 M |
+| `palP` (palabra rara de la pregunta + última palabra + palabra a medias) | como 7 bytes, 1 GiB | 9 | 32.5 M |
+
+El reparto sale de lo medido a 235 MB con el reparto anterior de 4 GiB: 24 y 48 bytes estaban al 100 %, el puente al 98 % y 12 bytes al 79 %, mientras 4 bytes usaba el 19 % y 7 bytes el 27 %. La memoria pasó de los órdenes cortos a los largos y a las tablas de palabras.
 
 Por qué esos números de bytes siguientes: en los datos reales, los 19 bytes más frecuentes cubren el 99.3 % de lo que sigue a un contexto de 4 bytes; 9 cubren el 98.4 % tras 7 bytes, y 4 cubren el 98.6–100 % tras 12, 24 o 48.
 
@@ -111,6 +113,12 @@ Las tablas de bytes exigen que el contexto coincida byte a byte: «el gato ne» 
 - `palP`: la palabra de la pregunta con mayor IDF + la palabra anterior + la palabra a medias.
 
 Medido a 20 MB, casi no cambian el BPB (1.546 / 1.780 frente a 1.543 / 1.784: el puente y las tablas de bytes ya predicen esos bytes cuando el texto es el de entrenamiento). Lo que mejoran es la **generación**: el F1 de palabras en común con la respuesta real pasa de 0.017 a 0.042 y las respuestas que terminan solas, del 40 % al 44 %. Cuando el modelo genera texto propio, los contextos de bytes dejan de coincidir antes que los de palabras. Apagando cada una al generar (`--apagar`): sin `pal2` el F1 baja a 0.023, sin `palP` a 0.037; aporta sobre todo `pal2`, y las dos juntas son lo mejor.
+
+### Probado y descartado: vectores de palabra (Random Indexing)
+
+Se probó dar a cada palabra un vector de 8192 dimensiones aprendido por coocurrencia (Kanerva: cada palabra suma el vector índice ternario disperso de sus vecinas a ±2 palabras de contenido), y usarlo de dos formas: un **tema** de la pregunta (suma de los vectores de sus palabras, convertida en uno de 64–1024 temas con SimHash) que entraba en una tabla junto a la última palabra, y un **puente semántico** por grupo de palabras parecidas.
+
+Los vectores sí aprenden parecidos razonables (a 20 MB: «number» → list, integer, given, value; «return» → len, str, usize, print). Pero no mejoraron al modelo de palabras: 1.546 / 1.780 BPB y F1 0.046 (36 % terminan solas) en la primera versión; 1.547 / 1.785 y F1 0.038 en la segunda, con filas sin colisiones y 64 temas. El puente exacto ya encuentra el contexto en el 96–99 % de los bytes de respuesta, y un tema de pregunta no dice qué byte viene. El código está en la rama `experimento-kanerva`.
 
 ### Qué contexto se queda cuando no hay sitio (admisión TinyLFU)
 
@@ -166,7 +174,7 @@ Aporte medido: quitar `hdc` empeora de +0.02 a +0.06 BPB según el tamaño. Es u
 `entrenar` usa por defecto **un lector por núcleo físico**. Cada ronda funciona así:
 
 1. A cada lector le tocan ~16 KB de muestras distintas.
-2. Todos leen a la vez. Las tablas de contexto (4 GB) se **comparten en solo lectura**: cada lector apunta sus cambios en una lista (contexto, byte, cantidad).
+2. Todos leen a la vez. Las tablas de contexto (8 GiB) se **comparten en solo lectura**: cada lector apunta sus cambios en una lista (contexto, byte, cantidad).
 3. Al terminar la ronda, las listas se aplican **en orden fijo** (lector 0, 1, 2…), un hilo por tabla. El resultado no depende de qué hilo fue más rápido: con `--semilla` es reproducible.
 4. El resto de lo aprendido se junta así: la proyección y las frecuencias de palabras suman sus cambios; la mezcla, los nodos y las medias **promedian** sus cambios (sumarlos hacía divergir la mezcla: 8.65 BPB).
 
@@ -229,7 +237,7 @@ Detalle de V6 a 235 MB con 1 vuelta: alpaca-es 1.317 · alpaca-gpt4-es 1.341 · 
 
 ## 13. El checkpoint
 
-`checkpoints\logos_brain.bin`, formato `LOGOS_V6`, ~5.2 GB. Guarda:
+`checkpoints\logos_brain.bin`, formato `LOGOS_V6`, ~8.7 GB. Guarda:
 
 - los contadores (bytes entrenados, estados absorbidos);
 - el estado hiperdimensional y los 64 nodos;

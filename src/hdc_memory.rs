@@ -1279,7 +1279,7 @@ impl HdcMemory {
         if &magic != CHECKPOINT_MAGIC {
             anyhow::bail!(
                 "{:?} usa un formato antiguo ({}): las tablas de contexto cambiaron (V6: tablas \
-                 dispersas de 4 GB). Entrena de nuevo con `logos entrenar --desde-cero`",
+                 dispersas). Entrena de nuevo con `logos entrenar --desde-cero`",
                 path,
                 String::from_utf8_lossy(&magic)
             );

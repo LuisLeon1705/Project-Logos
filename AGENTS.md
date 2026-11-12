@@ -29,7 +29,7 @@ Cualquier modificación futura a **Project-Logos** **DEBE** respetar estrictamen
 
 ## 2. Mapa de la Memoria (`src/hdc_memory.rs`)
 
-El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~5.2 GB; los V2–V5 se rechazan) guarda:
+El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~8.7 GB; los V2–V5 se rechazan) guarda:
 
 1. **Espacio hiperdimensional ($D = 8192$):** `byte_basis` (256 × 8192, SplitMix/logístico determinista), `global_inertial_field` (*No-Drop Law*), `active_context`, `ngram_trace`, `concept_nodes` (64 × 8192), `context_mean` y `write_projection` (256 × 1024: la lectura del byte `b` solo usa las dimensiones `(b & 7) + 8k`, así que solo se guardan esas).
 2. **Tablas de contexto** ([`src/context_tables.rs`](src/context_tables.rs), `HdcMemory::tables: Arc<ContextTables>`):
@@ -78,7 +78,7 @@ Historia (tablas V5, cerebros de 2 MB, BPB total / en respuestas): pesos fijos 2
 1. Medir siempre con `logos evaluar` (BPB y ablación) antes y después de cada cambio; conservar solo lo que mejore.
 2. La mezcla por concepto podría ganar con mucho más entrenamiento (más ejemplos por vector); volver a medirla a 50–100 MB.
 3. Probar `BRIDGE_CONTEXT_BYTES` (2–4) midiendo con datos reservados.
-4. **Capacidad de las tablas (resuelto en V6, vigilar):** con 20 MB, la tabla de 48 B está al 57 % y el puente al 46 %; con 235 MB (1 vuelta), 24 B y 48 B al 100 %, puente al 98 % y 12 B al 79 % (`evaluar` imprime la ocupación y los contextos encontrados). Si a 235 MB o más se llenan y el BPB deja de bajar, subir `SPARSE_BUDGET_MIB` (la máquina tiene 48 GB).
+4. **Capacidad de las tablas (8.2 GiB desde el paso 4; vigilar):** `SPARSE_BUDGET_MIB` = [128, 512, 1536, 1536, 1536, 1024] y `WORD_BUDGET_MIB` = [1024, 1024]. Antes (4 GiB): con 20 MB, la tabla de 48 B está al 57 % y el puente al 46 %; con 235 MB (1 vuelta), 24 B y 48 B al 100 %, puente al 98 % y 12 B al 79 % (`evaluar` imprime la ocupación y los contextos encontrados). Si a 235 MB o más se llenan y el BPB deja de bajar, subir `SPARSE_BUDGET_MIB` (la máquina tiene 48 GB).
 5. Lo que más pesa ahora (~121 µs/byte con un lector): el enjambre (~67 µs, de ellos ~20 la proyección) y la lectura con los 64 nodos (~42 µs). La plasticidad sube a ~7 µs por los accesos aleatorios a 4 GB.
 6. Entrenamiento con varios lectores (`train_parallel`):
    - Las tablas de contexto se comparten (`Arc`) en solo lectura durante la ronda. Cada lector escribe sus cambios en un `TableLog`, que `ContextTables::apply_logs` aplica en orden de lector, con un hilo por tabla (determinista).
@@ -95,6 +95,7 @@ Historia (tablas V5, cerebros de 2 MB, BPB total / en respuestas): pesos fijos 2
 - En V6 a 20 MB el puente aporta +0.09 en respuestas y los horizontes de 12–48 B +0.23.
 - **Generación** (`evaluar` la mide desde el paso 1 del plan de mejora; cerebro `confianza` de 20 MB, voraz): el 40 % de las respuestas termina sola (21 % `0x03`, 19 % al escribir ` R: `/` P: `, que ahora corta la generación), el 80 % en el idioma correcto, F1 de palabras de contenido **0.017**, repetición 0.3 %. El F1 casi nulo es el problema a resolver: frases plausibles de otro tema.
 - **Paso 2, modelo de palabras** (20 MB): 1.546 / 1.780 BPB (neutro), generación voraz: 44 % terminan solas, idioma 76 %, **F1 0.042**, repetición 0.8 %. `--apagar <componentes>` apaga componentes al predecir para medir su aporte en la generación.
+- **Paso 3, vectores de palabra (Random Indexing, descartado):** tema de la pregunta por SimHash + tabla de tema, y puente por grupo de palabras. A 20 MB: v1 1.546 / 1.780, F1 0.046, 36 % terminan solas; v2 (filas con dueño y votos, 64 temas) 1.547 / 1.785, F1 0.038. No mejora al paso 2. Código en la rama `experimento-kanerva`.
 - Probado y descartado: `MixerMode::Tramo` (vectores según el tramo de la respuesta: primer byte, 1–7, 8+): 1.551 / 1.789 e idioma correcto 68 %. Muestreo con la temperatura ajustada (≈1.5): bytes raros y UTF-8 roto, F1 0.007; a la mitad, F1 0.021 e idioma 76 % (sin ventaja clara). Generación voraz por defecto; `--temperatura` queda como opción.
 7. GPU: diseño en otra rama (`docs/gpu-kernels.md`), hecho para las tablas densas V5; habría que adaptarlo a las tablas dispersas. Un solo flujo no rinde en GPU por la dependencia byte a byte.
 

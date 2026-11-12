@@ -26,6 +26,8 @@ Núcleo experimental en **Rust (edición 2024)** que aprende a leer y escribir t
 .\logos chat                                                             # conversar
 ```
 
+O, con doble clic, **`entrenar_235mb.bat`**: entrena los 235 MB desde cero (unas 2 h 20 min) y deja la evaluación en `checkpoints\evaluacion_235mb.txt`.
+
 `logos.cmd` compila en modo release la primera vez y después solo ejecuta. Ctrl+C guarda; al relanzar `entrenar` sin `--desde-cero`, continúa donde quedó.
 
 ## Estado actual (noviembre de 2026)
@@ -33,7 +35,7 @@ Núcleo experimental en **Rust (edición 2024)** que aprende a leer y escribir t
 - **Formato `LOGOS_V6`:** tablas de contexto dispersas de 4 GB con huella y admisión TinyLFU, puente exacto por palabra y mezcla aprendida según el orden y la confianza del contexto más largo encontrado.
 - **Medido** (semilla 1, 30 muestras reservadas por dataset, sin duplicados): **1.906 bits/byte con 2 MB**, **1.568 con 20 MB** y **1.498 con 235 MB** (1.785 en las respuestas de chat), frente a 4.18 de deflate -9.
 - **Modelo de palabras** (dos tablas de 512 MB): casi no cambia el BPB, pero las respuestas comparten 2.5 veces más palabras con la respuesta real.
-- **Velocidad:** ~121 µs/byte con un lector; 25 000–35 000 B/s con 8 lectores. Usa ~5.5 GB de RAM al entrenar.
+- **Velocidad:** ~121 µs/byte con un lector; 25 000–35 000 B/s con 8 lectores. Usa ~9 GB de RAM al entrenar.
 
 ## Datasets
 
@@ -63,6 +65,6 @@ Se configuran en [`datasets.json`](datasets.json); para añadir uno basta con co
 ## Requisitos
 
 - Rust ≥ 1.85 (edición 2024).
-- **~5.5 GB de RAM** para entrenar o conversar (las tablas ocupan 5 GB).
-- Disco: ~2.4 GB para los datasets, más **~10.5 GB** para el cerebro (5.2 GB, más otro tanto temporal al guardar).
+- **~9 GB de RAM** para entrenar o conversar (las tablas ocupan 8.2 GiB).
+- Disco: ~2.4 GB para los datasets, más **~18 GB** para el cerebro (8.7 GB, más otro tanto temporal al guardar).
 - GPU opcional: `cargo build --release --features cuda` (solo se usa para la métrica de resonancia).
