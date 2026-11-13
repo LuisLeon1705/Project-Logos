@@ -120,6 +120,21 @@ Se probó dar a cada palabra un vector de 8192 dimensiones aprendido por coocurr
 
 Los vectores sí aprenden parecidos razonables (a 20 MB: «number» → list, integer, given, value; «return» → len, str, usize, print). Pero no mejoraron al modelo de palabras: 1.546 / 1.780 BPB y F1 0.046 (36 % terminan solas) en la primera versión; 1.547 / 1.785 y F1 0.038 en la segunda, con filas sin colisiones y 64 temas. El puente exacto ya encuentra el contexto en el 96–99 % de los bytes de respuesta, y un tema de pregunta no dice qué byte viene. El código está en la rama `experimento-kanerva`.
 
+### Probado y descartado: esqueleto episódico (plan de palabras clave)
+
+Se probó planificar cada respuesta antes de escribirla, sin guardar texto:
+- al final de cada respuesta de entrenamiento, sus 6 palabras más raras, en orden, se convertían en transiciones `(palabra o par de palabras de la pregunta, clave anterior) → clave siguiente`;
+- al leer ` R: ` se seguían las transiciones más votadas para formar un plan;
+- una componente `objetivo` empujaba los bytes de las palabras del plan aún no escritas, y otra, `fin`, empujaba `0x03` al agotarlo;
+- además, un puente por pares de palabras de la pregunta (`puente2`) y una mezcla con 4 estados del plan.
+
+Medido a 20 MB con 300 preguntas:
+- **El plan acierta poco:** precisión 0.18 y recall 0.17 frente a las palabras clave de la respuesta real; 0.18 / 0.18 eligiendo por voto × rareza. Con ~12 000 conversaciones, las transiciones más votadas son las palabras que siguen a casi cualquier pregunta.
+- **`objetivo` y `fin` empeoran:** solo se escribe el 3–5 % del plan, ninguna respuesta lo agota, y el cierre baja del 39 % al 30 % con +0.009 BPB en respuestas. `puente2` aporta +0.006 BPB en respuestas.
+- **Un efecto indirecto:** los cerebros *entrenados* con el plan y que generan sin `objetivo` ni `fin` dan F1 0.051–0.054 con dos semillas, frente a 0.036–0.041 de la referencia. Pero el cierre (39–42 % frente a 36–44 %) y el idioma (73–75 % frente a 73–77 %) no mejoran, y el BPB empeora (+0.010 en respuestas). La mezcla por estados sola no lo explica (F1 0.033). No compensa 1.5 GiB de tablas más un mecanismo que no se entiende.
+
+**Ruido entre semillas:** la misma configuración con otra semilla cambia el cierre en ±4 puntos y el F1 en ±0.005; el BPB solo en ±0.002. Las diferencias en generación más pequeñas que eso no son concluyentes. El código está en la rama `experimento-plan`.
+
 ### Qué contexto se queda cuando no hay sitio (admisión TinyLFU)
 
 El 76–96 % de los contextos de 12 bytes o más aparecen **una sola vez**. Si cada contexto nuevo echara a otro, los repetidos (los útiles) se perderían constantemente. Por eso cada tabla lleva un contador aproximado de 4 bits por contexto (dos hashes, se queda el mínimo, y se divide a la mitad cada cierto tiempo para olvidar lo viejo). Un contexto nuevo **solo entra** si se ha visto más veces de las que suma el contexto más débil de su conjunto. Así, los vistos una sola vez nunca desplazan a los que se repiten (Einziger et al., *TinyLFU*, 2017).
