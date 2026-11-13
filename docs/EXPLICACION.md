@@ -227,11 +227,14 @@ Coste: un lector no ve sus propios cambios de tablas hasta el final de su ronda 
 | **V6, 2 MB** (`referencia_2mb.bin`) | **1.906** | **2.159** | sin duplicados |
 | **V6, 20 MB** | **1.568** | **1.808** | sin duplicados |
 | V6, 235 MB, 2 vueltas | 1.550 | 1.896 | cuentos 1.19, pero chat peor que a 20 MB por la segunda vuelta |
-| **V6, 235 MB, 1 vuelta** | **1.498** | **1.785** | el mejor; código Rust peor que a 20 MB (ver abajo) |
+| V6, 235 MB, 1 vuelta, `orden`, 4 GiB | 1.498 | 1.785 | código Rust peor que a 20 MB (ver abajo) |
+| **V6, 235 MB, `confianza` + palabras + 8.2 GiB** | **1.432** | **1.697** | el mejor; mejora en los 7 datasets |
 
 Detalle de V6 a 20 MB por dataset: alpaca-es 1.415 · alpaca-gpt4-es 1.517 · oasst1 1.661 · rust-explicado 2.212 · humaneval-rust 2.206 · tinystories-valid 1.375 · tinystories-train 1.302 (deflate: 3.8–4.8).
 
 Detalle de V6 a 235 MB con 1 vuelta: alpaca-es 1.317 · alpaca-gpt4-es 1.341 · oasst1 1.656 · rust-explicado 2.612 · humaneval-rust 2.328 · tinystories-valid 1.201 · tinystories-train 1.150. Ablación: el puente aporta +0.125 en respuestas y los horizontes de 12–48 B +0.32; el estado HDC +0.02. Las tablas de 24 B y 48 B quedan al 100 % y el puente al 98 %. El código Rust empeora respecto a 20 MB: son 0.4 MB entre 235, y en tablas llenas sus contextos compiten con los de TinyStories, que se ven muchas más veces.
+
+Detalle del cerebro actual (235 MB, mezcla `confianza`, modelo de palabras, tablas de 8.2 GiB; 90.9 min de entrenamiento): alpaca-es 1.238 · alpaca-gpt4-es 1.259 · oasst1 1.555 · rust-explicado 2.453 · humaneval-rust 2.297 · tinystories-valid 1.163 · tinystories-train 1.118. Ocupación: 24 B 97 %, 48 B 99.5 %, `pal2` 92 %, `palP` 90 %, puente 78 %, 12 B 54 %. Generación (voraz, 150 preguntas): idioma correcto 85 % (el cerebro anterior, 73 %), F1 0.038 (antes 0.018), terminan solas 38 % (antes 45 %), repetición 0.6 %.
 
 ---
 

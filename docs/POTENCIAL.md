@@ -22,7 +22,7 @@ Comparado con un LLM pequeño entrenado con los mismos datos, Logos predice peor
 ### Lo que ya tiene a favor (medido)
 
 - **Aprende rápido con pocos datos.** Con 20 MB llega a 1.57 bits por byte y con 235 MB a 1.50 en texto que nunca vio, frente a 4.2 de deflate. Un compresor de mezcla de contextos clásico se mueve en ese mismo orden en texto parecido.
-- **Escala con los datos, por fin.** Con las tablas dispersas pasa de 1.906 BPB (2 MB) a 1.568 (20 MB) y 1.498 (235 MB). Antes empeoraba al crecer.
+- **Escala con los datos, por fin.** Con las tablas dispersas pasa de 1.906 BPB (2 MB) a 1.568 (20 MB) y 1.432 (235 MB). Antes empeoraba al crecer.
 - **Aprende en línea.** No hay separación entre entrenar y usar: cada byte leído actualiza el modelo al momento. Ningún LLM hace esto de forma barata.
 - **Todo en CPU**, con ~9 GB de RAM, a 25 000–35 000 bytes/s en un Ryzen de 8 núcleos.
 - **Interpretable.** Se puede preguntar "¿qué vino después de este contexto y cuántas veces?" y obtener la respuesta exacta.
