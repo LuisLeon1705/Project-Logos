@@ -19,6 +19,8 @@
 //! write their changes to a [`TableLog`], which is applied afterwards in a fixed order.
 
 use anyhow::Result;
+
+use crate::plan::{AnswerWord, Lexicon, WordTable};
 use rayon::prelude::*;
 use std::io::{Read, Write};
 
@@ -41,7 +43,7 @@ const COUNT_UNIT: f32 = 16.0;
 const SKETCH_MAX: u8 = 15;
 
 /// Number of tables in [`ContextTables`] (and per-table logs in a [`TableLog`]).
-pub const NUM_TABLES: usize = 10;
+pub const NUM_TABLES: usize = 11;
 
 /// Index of each table inside [`ContextTables`] and [`TableLog`].
 pub const T_O1: usize = 0;
@@ -54,6 +56,7 @@ pub const T_O48: usize = 6;
 pub const T_BRIDGE: usize = 7;
 pub const T_W2: usize = 8;
 pub const T_WQ: usize = 9;
+pub const T_B2: usize = 10;
 
 /// Memory given to each sparse table, in MiB: 4 B, 7 B, 12 B, 24 B, 48 B and bridge. Each
 /// budget includes its admission counters. With the word tables and the 64 MiB dense 2-byte
@@ -65,6 +68,10 @@ pub const SPARSE_BUDGET_MIB: [usize; 6] = [128, 512, 1536, 1536, 1536, 1024];
 /// Memory of the two word tables, in MiB: last two words (`w2`) and last word + the prompt's
 /// rarest word (`wq`). They are stored in an optional block at the end of the checkpoint.
 pub const WORD_BUDGET_MIB: [usize; 2] = [1024, 1024];
+
+/// Memory of the plan tables, in MiB: the bridge by pairs of question words (`b2`) and the
+/// keyword transitions of the episodic skeleton (`skeleton`). The lexicon adds 32 MiB.
+pub const PLAN_BUDGET_MIB: [usize; 2] = [1024, 512];
 
 // -------------------------------------------------------------------------------------------
 // Dense tables (orders 1 and 2)
@@ -544,6 +551,12 @@ pub struct ContextTables {
     /// Word model tied to the question: key = hash(the prompt's rarest word, previous word,
     /// current partial word). Only inside an answer.
     pub wq: Sparse9,
+    /// Bridge by pairs: key = hash(two of the question's rarest words, last answer bytes).
+    pub b2: Sparse4,
+    /// Episodic skeleton: (question word or pair, previous keyword) -> next keyword.
+    pub skeleton: WordTable,
+    /// How each keyword is written.
+    pub lexicon: Lexicon,
 }
 
 /// Changes recorded by a parallel reader during a round, one list per table:
@@ -551,6 +564,10 @@ pub struct ContextTables {
 #[derive(Clone, Default)]
 pub struct TableLog {
     pub entries: [Vec<(u64, u8, f32)>; NUM_TABLES],
+    /// Skeleton transitions `(key, next keyword, amount)`.
+    pub skeleton: Vec<(u64, u32, f32)>,
+    /// Keywords to add to the lexicon.
+    pub lexicon: Vec<AnswerWord>,
 }
 
 impl TableLog {
@@ -558,6 +575,8 @@ impl TableLog {
         for e in self.entries.iter_mut() {
             e.clear();
         }
+        self.skeleton.clear();
+        self.lexicon.clear();
     }
 }
 
@@ -577,6 +596,9 @@ impl ContextTables {
             bridge: Sparse4::new(mib(5)),
             w2: Sparse9::new((WORD_BUDGET_MIB[0] << 20) / divisor.max(1)),
             wq: Sparse9::new((WORD_BUDGET_MIB[1] << 20) / divisor.max(1)),
+            b2: Sparse4::new((PLAN_BUDGET_MIB[0] << 20) / divisor.max(1)),
+            skeleton: WordTable::new((PLAN_BUDGET_MIB[1] << 20) / divisor.max(1)),
+            lexicon: Lexicon::new(divisor),
         }
     }
 
@@ -593,7 +615,8 @@ impl ContextTables {
             T_O48 => self.o48.update(key, byte, amount),
             T_BRIDGE => self.bridge.update(key, byte, amount),
             T_W2 => self.w2.update(key, byte, amount),
-            _ => self.wq.update(key, byte, amount),
+            T_WQ => self.wq.update(key, byte, amount),
+            _ => self.b2.update(key, byte, amount),
         }
     }
 
@@ -607,7 +630,7 @@ impl ContextTables {
                 }
             }
         }
-        let Self { o1, o2, o4, o7, o12, o24, o48, bridge, w2, wq } = self;
+        let Self { o1, o2, o4, o7, o12, o24, o48, bridge, w2, wq, b2, skeleton, lexicon } = self;
         rayon::scope(|s| {
             s.spawn(|_| run(logs, T_O1, |k, b, a| o1.update(k as usize, b, a)));
             s.spawn(|_| run(logs, T_O2, |k, b, a| o2.update(k as usize, b, a)));
@@ -619,6 +642,17 @@ impl ContextTables {
             s.spawn(|_| run(logs, T_BRIDGE, |k, b, a| bridge.update(k, b, a)));
             s.spawn(|_| run(logs, T_W2, |k, b, a| w2.update(k, b, a)));
             s.spawn(|_| run(logs, T_WQ, |k, b, a| wq.update(k, b, a)));
+            s.spawn(|_| run(logs, T_B2, |k, b, a| b2.update(k, b, a)));
+            s.spawn(|_| {
+                for log in logs {
+                    for &(k, id, a) in &log.skeleton {
+                        skeleton.update(k, id, a);
+                    }
+                    for w in &log.lexicon {
+                        lexicon.insert(w);
+                    }
+                }
+            });
         });
     }
 
@@ -637,6 +671,12 @@ impl ContextTables {
             let (u, t) = tab.occupancy();
             v.push((name, u, t, tab.evictions, tab.refusals));
         }
+        let (u, t) = self.b2.occupancy();
+        v.push(("puente2", u, t, self.b2.evictions, self.b2.refusals));
+        let (u, t) = self.skeleton.occupancy();
+        v.push(("esqueleto", u, t, 0, 0));
+        let (u, t) = self.lexicon.occupancy();
+        v.push(("léxico", u, t, 0, 0));
         v
     }
 
@@ -671,6 +711,19 @@ impl ContextTables {
     pub fn read_word_tables(&mut self, r: &mut impl Read) -> Result<()> {
         self.w2.read_from(r)?;
         self.wq.read_from(r)
+    }
+
+    /// The plan tables (optional block after the word tables).
+    pub fn write_plan_tables(&self, w: &mut impl Write) -> Result<()> {
+        self.b2.write_to(w)?;
+        self.skeleton.write_to(w)?;
+        self.lexicon.write_to(w)
+    }
+
+    pub fn read_plan_tables(&mut self, r: &mut impl Read) -> Result<()> {
+        self.b2.read_from(r)?;
+        self.skeleton.read_from(r)?;
+        self.lexicon.read_from(r)
     }
 }
 

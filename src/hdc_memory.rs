@@ -9,7 +9,7 @@
 //! - Plain text samples (stories, code): `<text>` followed by [`END_OF_SAMPLE`].
 
 use crate::context_tables::{
-    ContextTables, T_BRIDGE, T_O1, T_O2, T_O4, T_O7, T_O12, T_O24, T_O48, T_W2, T_WQ, TableLog,
+    ContextTables, T_BRIDGE, T_O1, T_O2, T_O4, T_O7, T_O12, T_O24, T_O48, T_W2, T_WQ, T_B2, TableLog,
     context_key,
 };
 use anyhow::{Context, Result};
@@ -21,12 +21,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use crate::context_tables::{COUNT_LIMIT, COUNT_PRIOR};
+use crate::plan::{AnswerTokenizer, AnswerWord, PlanStep};
 
 /// Global Hyperdimensional Space Dimensionality ($D = 8192$).
 pub const HDC_DIM: usize = 8192;
 
 /// Number of emergent conceptual attractors in the internal graph $G$.
 pub const NUM_CONCEPTS: usize = 64;
+
+/// Mixing vectors (the largest mode, `Plan`, uses 240). The first [`NUM_CONCEPTS`] are stored
+/// where V6 always stored them; the rest in the optional `PLAN` block.
+pub const NUM_MIX_SETS: usize = 240;
 
 /// Byte vocabulary size (`u8` raw stream: 0..=255).
 pub const BYTE_VOCAB: usize = 256;
@@ -56,23 +61,25 @@ const CHECKPOINT_MAGIC: &[u8; 8] = b"LOGOS_V6";
 pub const PROJ_DIM: usize = HDC_DIM / 8;
 
 /// Number of prediction components mixed into the byte potentials.
-pub const NUM_COMPONENTS: usize = 13;
+pub const NUM_COMPONENTS: usize = 16;
 
 /// Names of the prediction components, in the order of [`ComponentScores::c`].
 pub const COMPONENT_NAMES: [&str; NUM_COMPONENTS] = [
     "hdc", "1B", "2B", "4B", "7B", "12B", "24B", "48B", "puente", "sintaxis", "habituacion",
-    "pal2", "palP",
+    "pal2", "palP", "puente2", "objetivo", "fin",
 ];
 
 /// Components that existed before the word model: checkpoints store these weights where they
 /// always did and the rest in the optional block at the end.
 pub const LEGACY_COMPONENTS: usize = 11;
+/// Components up to the word model (stored in the `WORD` block); the rest go in `PLAN`.
+pub const WORD_COMPONENTS_END: usize = 13;
 
 /// Starting mixing weights. The context tables and the bridge give log-probabilities, so a
 /// geometric mixture starts from small positive weights; habituation is subtracted. The
 /// `Unica` and `Concepto` mixers learn from here; `Fija` keeps them.
 pub const DEFAULT_MIX: [f32; NUM_COMPONENTS] =
-    [0.05, 0.10, 0.15, 0.20, 0.20, 0.20, 0.15, 0.15, 0.20, 1.0, -1.0, 0.15, 0.15];
+    [0.05, 0.10, 0.15, 0.20, 0.20, 0.20, 0.15, 0.15, 0.20, 1.0, -1.0, 0.15, 0.15, 0.15, 0.15, 0.15];
 
 /// Decay of the running context mean used to center concept competition (~500 bytes).
 const CONTEXT_MEAN_DECAY: f32 = 0.998;
@@ -97,6 +104,11 @@ pub enum MixerMode {
     /// Like `Orden`, times how much the longest context can be trusted (seen < 2 times, 2..8
     /// or 8+ times, with one or several next bytes): 60 vectors.
     Confianza,
+    /// Like `Confianza`, times the state of the answer's plan: no plan (or outside an answer),
+    /// plan pending with bridge support, plan used up, plan pending without bridge support:
+    /// 240 vectors. Only the vector of the current state learns, so the weights for a pending
+    /// or used-up plan are not touched while plans are still empty.
+    Plan,
 }
 
 impl MixerMode {
@@ -107,6 +119,7 @@ impl MixerMode {
             "concepto" => Some(Self::Concepto),
             "orden" => Some(Self::Orden),
             "confianza" => Some(Self::Confianza),
+            "plan" => Some(Self::Plan),
             _ => None,
         }
     }
@@ -117,6 +130,7 @@ impl MixerMode {
             Self::Concepto => 2,
             Self::Orden => 3,
             Self::Confianza => 4,
+            Self::Plan => 5,
         }
     }
     fn from_byte(b: u8) -> Self {
@@ -125,6 +139,7 @@ impl MixerMode {
             2 => Self::Concepto,
             3 => Self::Orden,
             4 => Self::Confianza,
+            5 => Self::Plan,
             _ => Self::Fija,
         }
     }
@@ -144,13 +159,18 @@ pub struct ComponentScores {
     /// Mixing vector for [`MixerMode::Confianza`]: `order_set` x 5 + confidence of the longest
     /// context found (0..4, see [`crate::context_tables::SparseTable::log_probs`]).
     pub conf_set: usize,
+    /// Mixing vector for [`MixerMode::Plan`]: `conf_set` x 4 + plan state (0 none, 1 pending
+    /// with bridge support, 2 used up, 3 pending without bridge support).
+    pub plan_set: usize,
     /// Whether each sparse table had the current context: 4, 7, 12, 24, 48 B, the bridge and
-    /// the two word tables (diagnostics in `evaluar`).
-    pub hits: [bool; 8],
+    /// the two word tables and the pair bridge (diagnostics in `evaluar`).
+    pub hits: [bool; 9],
 }
 
 /// Marks the optional block at the end of a checkpoint with the word model.
 const WORD_BLOCK_MAGIC: &[u8; 4] = b"WORD";
+/// Marks the optional block with the plan tables (after the `WORD` block).
+const PLAN_BLOCK_MAGIC: &[u8; 4] = b"PLAN";
 
 /// Initial value of the raw-prompt fallback hash (FNV-1a offset basis).
 const RAW_PROMPT_SEED: u64 = 0xCBF2_9CE4_8422_2325;
@@ -289,6 +309,8 @@ pub struct HdcMemory {
     pub table_log: Option<TableLog>,
     /// Learned document frequency of each prompt word (Count-Min-like hashed table).
     pub word_df: Vec<f32>,
+    /// Learned document frequency of each answer keyword (document = answer).
+    pub answer_df: Vec<f32>,
     /// Number of conversational samples (`P: ... R:`) whose words were counted in `word_df`.
     pub conversational_samples_seen: f64,
     /// When false (chat / evaluation) reading a prompt does not update `word_df`.
@@ -324,6 +346,20 @@ pub struct HdcMemory {
     pub prompt_raw_hash: u64,
     /// The prompt word with the highest learned rarity (0 = none), for the `wq` word table.
     pub prompt_top_word: u64,
+    /// Pairs of the prompt's 3 rarest words, with weights (sum 1), for the pair bridge.
+    pub prompt_pairs: Vec<(u64, f64)>,
+    /// Content words of the answer being read or generated.
+    pub answer_tok: AnswerTokenizer,
+    /// Keyword candidates of the answer being read (learning only), for the skeleton.
+    pub answer_words: Vec<AnswerWord>,
+    /// Plan of the current answer: target keywords in order.
+    pub plan: Vec<PlanStep>,
+    /// Probability that the answer ends before its first keyword.
+    pub plan_end_first: f32,
+    /// Plan steps already written (bit i = step i).
+    pub plan_consumed: u8,
+    /// Highest plan step written so far (-1 = none).
+    pub plan_last: i8,
     /// Structural code balance counters (`{}` braces, `()` parens, `[]` brackets).
     pub brace_depth: i32,
     pub paren_depth: i32,
@@ -391,10 +427,11 @@ impl HdcMemory {
             tables: Arc::new(ContextTables::new(divisor)),
             table_log: None,
             word_df: vec![0.0f32; WORD_DF_BUCKETS],
+            answer_df: vec![0.0f32; WORD_DF_BUCKETS],
             conversational_samples_seen: 0.0,
             learning_enabled: true,
             disabled_components: [false; NUM_COMPONENTS],
-            mix_sets: vec![DEFAULT_MIX; NUM_CONCEPTS],
+            mix_sets: vec![DEFAULT_MIX; NUM_MIX_SETS],
             mixer_mode: MixerMode::Fija,
             mixer_lr: DEFAULT_MIXER_LR,
             last_concept: 0,
@@ -409,6 +446,13 @@ impl HdcMemory {
             prompt_words: Vec::with_capacity(MAX_PROMPT_WORDS),
             prompt_raw_hash: RAW_PROMPT_SEED,
             prompt_top_word: 0,
+            prompt_pairs: Vec::new(),
+            answer_tok: AnswerTokenizer::default(),
+            answer_words: Vec::new(),
+            plan: Vec::new(),
+            plan_end_first: 0.0,
+            plan_consumed: 0,
+            plan_last: -1,
             brace_depth: 0,
             paren_depth: 0,
             bracket_depth: 0,
@@ -552,6 +596,8 @@ impl HdcMemory {
             .iter()
             .fold((0u64, 0.0f64), |best, &(w, x)| if x > best.1 { (w, x) } else { best })
             .0;
+        let weights = self.prompt_word_weights();
+        self.build_plan_state(&weights);
     }
 
     /// Keys of the two word tables for the context that ends at the last byte of `conv`:
@@ -596,6 +642,17 @@ impl HdcMemory {
         self.conv_history.copy_within(1..CONV_HISTORY_LEN, 0);
         self.conv_history[CONV_HISTORY_LEN - 1] = x;
 
+        if self.in_response_segment {
+            if x == END_OF_SAMPLE {
+                if let Some(w) = self.answer_tok.flush() {
+                    self.on_answer_word(w);
+                }
+                self.learn_skeleton();
+            } else if let Some(w) = self.answer_tok.push(x) {
+                self.on_answer_word(w);
+            }
+        }
+
         if x == END_OF_SAMPLE {
             self.in_prompt_segment = false;
             self.in_response_segment = false;
@@ -612,6 +669,7 @@ impl HdcMemory {
             self.prompt_words.clear();
             self.prompt_raw_hash = RAW_PROMPT_SEED;
             self.prompt_top_word = 0;
+            self.clear_plan_state();
             return;
         }
 
@@ -658,6 +716,152 @@ impl HdcMemory {
     pub fn advance_generation_cursor(&mut self, emitted: u8) {
         self.conv_history.copy_within(1..CONV_HISTORY_LEN, 0);
         self.conv_history[CONV_HISTORY_LEN - 1] = emitted;
+        if self.in_response_segment {
+            if let Some(w) = self.answer_tok.push(emitted) {
+                self.on_answer_word(w);
+            }
+        }
+    }
+
+    /// Forgets the prompt pairs, the plan and the answer words.
+    fn clear_plan_state(&mut self) {
+        self.prompt_pairs.clear();
+        self.answer_tok.reset();
+        self.answer_words.clear();
+        self.plan.clear();
+        self.plan_end_first = 0.0;
+        self.plan_consumed = 0;
+        self.plan_last = -1;
+    }
+
+    /// A content word of the answer was completed: it is kept for the skeleton (learning) and,
+    /// if it is a plan target, marked as written, in any order.
+    fn on_answer_word(&mut self, w: AnswerWord) {
+        if self.learning_enabled && self.answer_words.len() < 256 {
+            self.answer_words.push(w);
+        }
+        if let Some(i) = self.plan.iter().position(|s| s.word.id == w.id) {
+            self.plan_consumed |= 1 << i;
+            self.plan_last = self.plan_last.max(i as i8);
+        }
+    }
+
+    /// End of an answer while learning: its rarest words, in order, become skeleton
+    /// transitions from every prompt word and pair; then the words are forgotten.
+    fn learn_skeleton(&mut self) {
+        if !self.learning_enabled || self.answer_words.is_empty() || self.prompt_words.is_empty() {
+            self.answer_words.clear();
+            return;
+        }
+        let n = self.conversational_samples_seen;
+        let df = &self.answer_df;
+        let keys = crate::plan::keywords(&self.answer_words, |id| {
+            crate::plan::answer_idf(df[Self::word_df_bucket(id as u64)], n)
+        });
+        let mut seen: Vec<u32> = Vec::new();
+        for w in &self.answer_words {
+            if !seen.contains(&w.id) {
+                seen.push(w.id);
+                let b = Self::word_df_bucket(w.id as u64);
+                self.answer_df[b] += 1.0;
+            }
+        }
+        let mut seq = Vec::with_capacity(keys.len() + 2);
+        seq.push(crate::plan::START);
+        seq.extend(keys.iter().map(|k| k.id));
+        seq.push(crate::plan::END);
+        let questions: Vec<u64> = self
+            .prompt_words
+            .iter()
+            .copied()
+            .chain(self.prompt_pairs.iter().map(|p| p.0))
+            .collect();
+        for &q in &questions {
+            for pair in seq.windows(2) {
+                let key = crate::plan::transition_key(q, pair[0]);
+                self.learn_skeleton_step(key, pair[1]);
+            }
+        }
+        for k in &keys {
+            self.learn_keyword(*k);
+        }
+        self.answer_words.clear();
+    }
+
+    fn learn_skeleton_step(&mut self, key: u64, next: u32) {
+        match &mut self.table_log {
+            Some(log) => log.skeleton.push((key, next, 1.0)),
+            None => Arc::get_mut(&mut self.tables)
+                .expect("las tablas están compartidas con otro lector: activa un TableLog")
+                .skeleton
+                .update(key, next, 1.0),
+        }
+    }
+
+    fn learn_keyword(&mut self, w: AnswerWord) {
+        match &mut self.table_log {
+            Some(log) => log.lexicon.push(w),
+            None => Arc::get_mut(&mut self.tables)
+                .expect("las tablas están compartidas con otro lector: activa un TableLog")
+                .lexicon
+                .insert(&w),
+        }
+    }
+
+    /// Hash of a pair of prompt words (the same in either order).
+    #[inline]
+    pub fn pair_hash(a: u64, b: u64) -> u64 {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        Self::mix64(lo ^ hi.rotate_left(29) ^ 0x9A12_0000_0000_0002)
+    }
+
+    /// Builds the pairs of the prompt's rarest words and the plan of the answer.
+    fn build_plan_state(&mut self, weights: &[(u64, f64)]) {
+        let mut top: Vec<(u64, f64)> = weights.to_vec();
+        top.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        top.truncate(3);
+        self.prompt_pairs.clear();
+        for i in 0..top.len() {
+            for j in i + 1..top.len() {
+                self.prompt_pairs.push((Self::pair_hash(top[i].0, top[j].0), top[i].1 * top[j].1));
+            }
+        }
+        let total: f64 = self.prompt_pairs.iter().map(|p| p.1).sum();
+        if total > 0.0 {
+            for p in self.prompt_pairs.iter_mut() {
+                p.1 /= total;
+            }
+        }
+        let t = &*self.tables;
+        let pairs = &self.prompt_pairs;
+        let votes = |prev: u32| {
+            let mut v: Vec<(u32, f32)> = Vec::new();
+            for &(q, w) in weights.iter().chain(pairs.iter()) {
+                for (id, p) in t.skeleton.next(crate::plan::transition_key(q, prev)) {
+                    match v.iter_mut().find(|x| x.0 == id) {
+                        Some(x) => x.1 += w as f32 * p,
+                        None => v.push((id, w as f32 * p)),
+                    }
+                }
+            }
+            v
+        };
+        let n = self.conversational_samples_seen;
+        let df = &self.answer_df;
+        let rarity = |id: u32| crate::plan::answer_idf(df[Self::word_df_bucket(id as u64)], n) as f32;
+        let (plan, end_first) = crate::plan::build_plan(votes, rarity, &t.lexicon);
+        self.plan = plan;
+        self.plan_end_first = end_first;
+        self.plan_consumed = 0;
+        self.plan_last = -1;
+        self.answer_tok.reset();
+        self.answer_words.clear();
+    }
+
+    /// True when every step of a non-empty plan has been written.
+    #[inline]
+    pub fn plan_used_up(&self) -> bool {
+        !self.plan.is_empty() && self.plan_consumed.count_ones() as usize == self.plan.len()
     }
 
     /// Resets the rolling histories and segment state before reading a new, independent input.
@@ -672,6 +876,7 @@ impl HdcMemory {
         self.prompt_words.clear();
         self.prompt_raw_hash = RAW_PROMPT_SEED;
         self.prompt_top_word = 0;
+        self.clear_plan_state();
         self.brace_depth = 0;
         self.paren_depth = 0;
         self.bracket_depth = 0;
@@ -931,7 +1136,7 @@ impl HdcMemory {
             Vec::new()
         };
         let mut bridge_hit = false;
-        let mut hits6 = [hits[0], hits[1], hits[2], hits[3], hits[4], false, false, false];
+        let mut hits6 = [hits[0], hits[1], hits[2], hits[3], hits[4], false, false, false, false];
         if !weights.is_empty() {
             let ctx = Self::bridge_context_hash(history);
             let mut mix = [0.0f32; BYTE_VOCAB];
@@ -963,6 +1168,85 @@ impl HdcMemory {
             c[12] = [-(BYTE_VOCAB as f32).ln(); BYTE_VOCAB];
         }
 
+        // Bridge by pairs of the question's rarest words.
+        c[13] = [-(BYTE_VOCAB as f32).ln(); BYTE_VOCAB];
+        if self.in_response_segment && !self.prompt_pairs.is_empty() {
+            let ctx = Self::bridge_context_hash(history);
+            let mut mix = [0.0f32; BYTE_VOCAB];
+            let mut weight_hit = 0.0f32;
+            for &(pair, weight) in &self.prompt_pairs {
+                if t.b2.add_probs(Self::bridge_key(pair, ctx), weight as f32, &mut mix) {
+                    weight_hit += weight as f32;
+                }
+            }
+            if weight_hit > 0.0 {
+                hits6[8] = true;
+                for b in 0..BYTE_VOCAB {
+                    c[13][b] = (mix[b] / weight_hit).max(1e-12).ln();
+                }
+            }
+        }
+
+        // Plan: push the bytes that continue the next (up to 2) unwritten target words, and
+        // the probability of ending the answer after the last written target.
+        let uniform = -(BYTE_VOCAB as f32).ln();
+        c[14] = [uniform; BYTE_VOCAB];
+        c[15] = [uniform; BYTE_VOCAB];
+        let has_plan = self.in_response_segment && !self.plan.is_empty();
+        if has_plan {
+            let partial = self.answer_tok.partial();
+            let at_boundary = partial.is_empty() && !AnswerTokenizer::is_letter(prev1);
+            let mut mass = [0.0f32; BYTE_VOCAB];
+            let mut any = false;
+            let targets = (0..self.plan.len()).filter(|&i| self.plan_consumed & (1 << i) == 0).take(2);
+            for (rank, i) in targets.enumerate() {
+                let w = &self.plan[i].word;
+                let spelling = &w.bytes[..w.len as usize];
+                if spelling.len() > partial.len()
+                    && spelling.starts_with(partial)
+                    && (!partial.is_empty() || at_boundary)
+                {
+                    let share = if rank == 0 { 2.0 / 3.0 } else { 1.0 / 3.0 };
+                    let next = spelling[partial.len()];
+                    if partial.is_empty() && next.is_ascii_lowercase() {
+                        mass[next as usize] += share * 0.5;
+                        mass[next.to_ascii_uppercase() as usize] += share * 0.5;
+                    } else {
+                        mass[next as usize] += share;
+                    }
+                    any = true;
+                }
+            }
+            if any {
+                let total: f32 = mass.iter().sum();
+                for b in 0..BYTE_VOCAB {
+                    c[14][b] = (0.5 * mass[b] / total + 0.5 / BYTE_VOCAB as f32).ln();
+                }
+            }
+            let p_end = if self.plan_last < 0 {
+                self.plan_end_first
+            } else if self.plan_used_up() {
+                self.plan.last().map_or(0.5, |s| s.end_after)
+            } else {
+                self.plan[self.plan_last as usize].end_after
+            }
+            .clamp(1e-4, 1.0 - 1e-4);
+            for b in 0..BYTE_VOCAB {
+                c[15][b] = ((1.0 - p_end) / (BYTE_VOCAB - 1) as f32).ln();
+            }
+            c[15][END_OF_SAMPLE as usize] = p_end.ln();
+        }
+        let plan_state = if !has_plan {
+            0
+        } else if self.plan_used_up() {
+            2
+        } else if bridge_hit {
+            1
+        } else {
+            3
+        };
+        let plan_set = conf_set * 4 + plan_state;
+
         let brace_d = self.brace_depth;
         let paren_d = self.paren_depth;
         let bracket_d = self.bracket_depth;
@@ -987,7 +1271,7 @@ impl HdcMemory {
             };
             c[10][b] = (self.empirical_byte_dist[b] * 3.6).min(0.90);
         }
-        ComponentScores { c, order_set, conf_set, hits: hits6 }
+        ComponentScores { c, order_set, conf_set, plan_set, hits: hits6 }
     }
 
     /// Combines component scores with a weight vector into 256 byte potentials.
@@ -1013,6 +1297,7 @@ impl HdcMemory {
             MixerMode::Concepto => self.last_concept,
             MixerMode::Orden => scores.order_set,
             MixerMode::Confianza => scores.conf_set,
+            MixerMode::Plan => scores.plan_set,
             _ => 0,
         }
     }
@@ -1170,6 +1455,18 @@ impl HdcMemory {
             }
         }
 
+        // Bridge by pairs of the question's rarest words.
+        if self.prev_in_response && !self.prompt_pairs.is_empty() {
+            let ctx = Self::bridge_context_hash(pre_history);
+            for i in 0..self.prompt_pairs.len() {
+                let key = Self::bridge_key(self.prompt_pairs[i].0, ctx);
+                self.learn(T_B2, key, target_byte, amount);
+                if penalty > 0.0 {
+                    self.learn(T_B2, key, emitted_byte, -penalty);
+                }
+            }
+        }
+
         // Word model.
         let topic = if self.prev_in_response { self.prompt_top_word } else { 0 };
         let (kw2, kwq) = Self::word_keys(&self.prev_conv_history, topic);
@@ -1228,17 +1525,29 @@ impl HdcMemory {
             w.write_all(&self.conversational_samples_seen.to_le_bytes())?;
             w.write_all(&[self.mixer_mode.to_byte()])?;
             w.write_all(&self.mixer_lr.to_le_bytes())?;
-            for set in &self.mix_sets {
+            for set in &self.mix_sets[..NUM_CONCEPTS] {
                 write_f32_slice(&mut w, &set[..LEGACY_COMPONENTS])?;
             }
             write_f32_slice(&mut w, &self.context_mean.data)?;
             // Optional block (brains saved before the word model end above): the mixing
             // weights of the newer components, then the word tables.
             w.write_all(WORD_BLOCK_MAGIC)?;
-            for set in &self.mix_sets {
-                write_f32_slice(&mut w, &set[LEGACY_COMPONENTS..])?;
+            for set in &self.mix_sets[..NUM_CONCEPTS] {
+                write_f32_slice(&mut w, &set[LEGACY_COMPONENTS..WORD_COMPONENTS_END])?;
             }
             self.tables.write_word_tables(&mut w)?;
+            // Second optional block: the plan (newer mixing weights, the extra mixing vectors,
+            // the pair bridge, the skeleton, the lexicon and the answer-word frequencies).
+            w.write_all(PLAN_BLOCK_MAGIC)?;
+            for set in &self.mix_sets[..NUM_CONCEPTS] {
+                write_f32_slice(&mut w, &set[WORD_COMPONENTS_END..])?;
+            }
+            w.write_all(&((self.mix_sets.len() - NUM_CONCEPTS) as u32).to_le_bytes())?;
+            for set in &self.mix_sets[NUM_CONCEPTS..] {
+                write_f32_slice(&mut w, set)?;
+            }
+            self.tables.write_plan_tables(&mut w)?;
+            write_f32_slice(&mut w, &self.answer_df)?;
             w.flush()?;
         }
         fs::rename(&tmp_path, path)
@@ -1321,18 +1630,38 @@ impl HdcMemory {
         r.read_exact(&mut lr)?;
         self.mixer_lr = f32::from_le_bytes(lr);
         for set in self.mix_sets.iter_mut() {
+            *set = DEFAULT_MIX;
+        }
+        for set in self.mix_sets[..NUM_CONCEPTS].iter_mut() {
             read_f32_slice(&mut r, &mut set[..LEGACY_COMPONENTS])?;
-            set[LEGACY_COMPONENTS..].copy_from_slice(&DEFAULT_MIX[LEGACY_COMPONENTS..]);
         }
         read_f32_slice(&mut r, &mut self.context_mean.data)?;
         let mut magic = [0u8; 4];
         if r.read_exact(&mut magic).is_ok() && &magic == WORD_BLOCK_MAGIC {
-            for set in self.mix_sets.iter_mut() {
-                read_f32_slice(&mut r, &mut set[LEGACY_COMPONENTS..])?;
+            for set in self.mix_sets[..NUM_CONCEPTS].iter_mut() {
+                read_f32_slice(&mut r, &mut set[LEGACY_COMPONENTS..WORD_COMPONENTS_END])?;
             }
             Arc::get_mut(&mut self.tables)
                 .context("no se puede cargar un cerebro mientras sus tablas están compartidas")?
                 .read_word_tables(&mut r)?;
+            if r.read_exact(&mut magic).is_ok() && &magic == PLAN_BLOCK_MAGIC {
+                for set in self.mix_sets[..NUM_CONCEPTS].iter_mut() {
+                    read_f32_slice(&mut r, &mut set[WORD_COMPONENTS_END..])?;
+                }
+                let mut n = [0u8; 4];
+                r.read_exact(&mut n)?;
+                for i in 0..u32::from_le_bytes(n) as usize {
+                    let mut set = [0.0f32; NUM_COMPONENTS];
+                    read_f32_slice(&mut r, &mut set)?;
+                    if let Some(slot) = self.mix_sets.get_mut(NUM_CONCEPTS + i) {
+                        *slot = set;
+                    }
+                }
+                Arc::get_mut(&mut self.tables)
+                    .context("no se puede cargar un cerebro mientras sus tablas están compartidas")?
+                    .read_plan_tables(&mut r)?;
+                read_f32_slice(&mut r, &mut self.answer_df)?;
+            }
         }
         Ok(())
     }
@@ -1363,6 +1692,7 @@ impl HdcMemory {
         }
         sum_table!(write_projection, -2.0, 2.0);
         sum_table!(word_df, 0.0, f32::MAX);
+        sum_table!(answer_df, 0.0, f32::MAX);
 
         let mean = 1.0 / n;
         // The mixer is learned by gradient: every worker pushes from the same starting point in
@@ -1425,6 +1755,13 @@ impl HdcMemory {
         self.prompt_words.clone_from(&src.prompt_words);
         self.prompt_raw_hash = src.prompt_raw_hash;
         self.prompt_top_word = src.prompt_top_word;
+        self.prompt_pairs.clone_from(&src.prompt_pairs);
+        self.answer_tok = src.answer_tok.clone();
+        self.answer_words.clone_from(&src.answer_words);
+        self.plan.clone_from(&src.plan);
+        self.plan_end_first = src.plan_end_first;
+        self.plan_consumed = src.plan_consumed;
+        self.plan_last = src.plan_last;
         self.brace_depth = src.brace_depth;
         self.paren_depth = src.paren_depth;
         self.bracket_depth = src.bracket_depth;
@@ -1438,6 +1775,7 @@ impl HdcMemory {
     pub fn copy_learning_from(&mut self, src: &HdcMemory) {
         self.write_projection.copy_from_slice(&src.write_projection);
         self.word_df.copy_from_slice(&src.word_df);
+        self.answer_df.copy_from_slice(&src.answer_df);
         self.mix_sets.clone_from(&src.mix_sets);
         for (dst, s) in self.concept_nodes.iter_mut().zip(src.concept_nodes.iter()) {
             dst.data.copy_from_slice(&s.data);
@@ -1477,7 +1815,7 @@ fn merge_slices(base: &mut [f32], others: &[&[f32]], scale: f32, lo: f32, hi: f3
 /// topic, so they are not used as bridge keys. Content words (verbs, nouns, ...) are kept
 /// and weighted by their learned rarity instead of being filtered by hand.
 #[inline]
-fn is_function_word(w: &[u8]) -> bool {
+pub(crate) fn is_function_word(w: &[u8]) -> bool {
     matches!(
         w,
         // Spanish: articles, prepositions, pronouns, conjunctions, auxiliaries, question words

@@ -747,10 +747,10 @@ impl LogosTrainer {
         let mut grand = EvalAcc::new(n_cfg);
         // Per dataset: bytes where each sparse table had the context (4..48 B over all bytes,
         // bridge over answer bytes).
-        let mut found: Vec<(String, [u64; 8], u64, u64)> = Vec::new();
+        let mut found: Vec<(String, [u64; 9], u64, u64)> = Vec::new();
         for (si, ws) in sources.iter().enumerate() {
             let mut acc = EvalAcc::new(n_cfg);
-            let mut hit_counts = [0u64; 8];
+            let mut hit_counts = [0u64; 9];
             let constant_byte = argmax(&self.memory.empirical_byte_dist);
             for sample in &report[si] {
                 self.walk_sample(sample, |predicted, pots, target, in_answer, hits| {
@@ -802,13 +802,13 @@ impl LogosTrainer {
 
         println!("\n  CONTEXTOS ENCONTRADOS en las tablas (% de bytes; el puente, % de bytes de respuesta)");
         println!(
-            "  {:<18} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6}",
-            "dataset", "4B", "7B", "12B", "24B", "48B", "puente", "pal2", "palP"
+            "  {:<18} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>7}",
+            "dataset", "4B", "7B", "12B", "24B", "48B", "puente", "pal2", "palP", "puente2"
         );
         for (name, h, bytes, answer) in &found {
             let pct = |x: u64, n: u64| 100.0 * x as f64 / n.max(1) as f64;
             println!(
-                "  {:<18} {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>6.1}% {:>5.1}% {:>5.1}%",
+                "  {:<18} {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>6.1}% {:>5.1}% {:>5.1}% {:>6.1}%",
                 name,
                 pct(h[0], *bytes),
                 pct(h[1], *bytes),
@@ -817,7 +817,8 @@ impl LogosTrainer {
                 pct(h[4], *bytes),
                 pct(h[5], *answer),
                 pct(h[6], *bytes),
-                pct(h[7], *answer)
+                pct(h[7], *answer),
+                pct(h[8], *answer)
             );
         }
 
@@ -881,11 +882,13 @@ impl LogosTrainer {
         println!("  fin = cómo terminó (byte de fin / empezó otro turno ' R: ' o ' P: ' / llegó al límite);");
         println!("  idioma = mismo idioma que la respuesta real; F1 = palabras de contenido en común con ella;");
         println!("  repet. = trigramas de palabras repetidos dentro de la respuesta. Compara versiones, no es nota absoluta.");
+        println!("  0x03 agot. = terminó con el byte de fin y el plan ya escrito entero; cubre = parte del plan escrita.");
         println!(
-            "  {:<22} {:>4} {:>6} {:>6} {:>6} {:>7} {:>6} {:>7} {:>6}",
-            "decodificación", "n", "0x03", "turno", "límite", "idioma", "F1", "repet.", "bytes"
+            "  {:<22} {:>4} {:>6} {:>6} {:>6} {:>7} {:>6} {:>7} {:>6} {:>6} {:>6}",
+            "decodificación", "n", "0x03", "turno", "límite", "idioma", "F1", "repet.", "bytes", "agot.", "cubre"
         );
         let mut examples: Vec<String> = Vec::new();
+        let mut plan_line = String::new();
         for &factor in GEN_EVAL_FACTORS.iter() {
             self.sample_temperature = factor * fitted_temp;
             let label = if factor == 0.0 {
@@ -901,9 +904,11 @@ impl LogosTrainer {
                     let question = sample[..idx].trim_start_matches("P: ").to_string();
                     let reference = sample[idx + 4..].trim_end_matches(char::from(END_OF_SAMPLE));
                     self.read_input(&format!("P: {} R: ", question));
+                    acc.add_plan(&self.memory, reference);
                     let (bytes, reason) = self.generate_bytes(Some(&question), GEN_EVAL_LEN, true);
                     let answer = String::from_utf8_lossy(&bytes).into_owned();
                     acc.add(&answer, reference, reason);
+                    acc.add_coverage(&self.memory, reason);
                     if first {
                         first = false;
                         let short: String = answer.trim().chars().take(150).collect();
@@ -918,7 +923,7 @@ impl LogosTrainer {
             }
             let pct = |x: u64| 100.0 * x as f64 / acc.n as f64;
             println!(
-                "  {:<22} {:>4} {:>5.0}% {:>5.0}% {:>5.0}% {:>6.0}% {:>6.3} {:>6.1}% {:>6.0}",
+                "  {:<22} {:>4} {:>5.0}% {:>5.0}% {:>5.0}% {:>6.0}% {:>6.3} {:>6.1}% {:>6.0} {:>5.0}% {:>5.0}%",
                 label,
                 acc.n,
                 pct(acc.end_byte),
@@ -927,8 +932,24 @@ impl LogosTrainer {
                 100.0 * acc.lang_ok as f64 / acc.lang_n.max(1) as f64,
                 acc.f1_sum / acc.n as f64,
                 100.0 * acc.rep_sum / acc.n as f64,
-                acc.len_sum as f64 / acc.n as f64
+                acc.len_sum as f64 / acc.n as f64,
+                pct(acc.end_used_up),
+                100.0 * acc.coverage_sum / acc.planned.max(1) as f64
             );
+            if factor == 0.0 {
+                plan_line = format!(
+                    "  PLAN (antes de generar): {:.0}% de las preguntas tienen plan, {:.1} palabras de media; \
+                     precisión {:.2} (palabras del plan que están entre las clave de la respuesta real), \
+                     recall {:.2} (palabras clave reales que predijo el plan)",
+                    pct(acc.planned),
+                    acc.plan_len_sum as f64 / acc.planned.max(1) as f64,
+                    acc.plan_precision_sum / acc.planned.max(1) as f64,
+                    acc.plan_recall_sum / acc.recall_n.max(1) as f64
+                );
+            }
+        }
+        if !plan_line.is_empty() {
+            println!("{}", plan_line);
         }
         if !examples.is_empty() {
             println!("\n  Ejemplos (primera pregunta reservada de cada dataset):");
@@ -944,7 +965,7 @@ impl LogosTrainer {
     /// the byte belongs to an answer (`R: ...`).
     fn walk_sample<F>(&mut self, sample: &str, mut f: F)
     where
-        F: FnMut(u8, &[[f32; BYTE_VOCAB]], u8, bool, [bool; 8]),
+        F: FnMut(u8, &[[f32; BYTE_VOCAB]], u8, bool, [bool; 9]),
     {
         self.memory.reset_stream_state();
         self.memory.read_byte(END_OF_SAMPLE);
@@ -1352,7 +1373,7 @@ fn next_mixed_sample(
 }
 
 /// Ablation configurations: name and the components switched off.
-const ABLATIONS: [(&str, &[usize]); 8] = [
+const ABLATIONS: [(&str, &[usize]); 12] = [
     ("completo", &[]),
     ("sin hdc", &[0]),
     ("sin puente", &[8]),
@@ -1360,7 +1381,11 @@ const ABLATIONS: [(&str, &[usize]); 8] = [
     ("sin pal2", &[11]),
     ("sin palP", &[12]),
     ("sin palabras", &[11, 12]),
-    ("solo 1-4B", &[0, 4, 5, 6, 7, 8, 11, 12]),
+    ("sin puente2", &[13]),
+    ("sin objetivo", &[14]),
+    ("sin fin", &[15]),
+    ("sin plan", &[14, 15]),
+    ("solo 1-4B", &[0, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15]),
 ];
 
 /// Bytes per dataset used to fit the softmax temperature.
@@ -1642,9 +1667,54 @@ struct GenAcc {
     f1_sum: f64,
     rep_sum: f64,
     len_sum: u64,
+    /// Questions with a non-empty plan, and plan quality against the real answer's keywords.
+    planned: u64,
+    plan_len_sum: u64,
+    plan_precision_sum: f64,
+    plan_recall_sum: f64,
+    recall_n: u64,
+    /// Planned answers: share of the plan written, and endings with the plan used up.
+    coverage_sum: f64,
+    end_used_up: u64,
 }
 
 impl GenAcc {
+    /// Plan of the question just read, against the keywords of the real answer (chosen as in
+    /// training: the rarest content words by answer frequency).
+    fn add_plan(&mut self, memory: &HdcMemory, reference: &str) {
+        let n = memory.conversational_samples_seen;
+        let words = crate::plan::AnswerTokenizer::words_of(reference.as_bytes());
+        let truth: Vec<u32> = crate::plan::keywords(&words, |id| {
+            crate::plan::answer_idf(memory.answer_df[HdcMemory::word_df_bucket(id as u64)], n)
+        })
+        .iter()
+        .map(|w| w.id)
+        .collect();
+        if !memory.plan.is_empty() {
+            self.planned += 1;
+            self.plan_len_sum += memory.plan.len() as u64;
+            let hits = memory.plan.iter().filter(|s| truth.contains(&s.word.id)).count();
+            self.plan_precision_sum += hits as f64 / memory.plan.len() as f64;
+        }
+        if !truth.is_empty() {
+            self.recall_n += 1;
+            let hits = truth.iter().filter(|id| memory.plan.iter().any(|s| s.word.id == **id)).count();
+            self.plan_recall_sum += hits as f64 / truth.len() as f64;
+        }
+    }
+
+    /// After generating: how much of the plan was written, and whether the answer ended with
+    /// the plan used up.
+    fn add_coverage(&mut self, memory: &HdcMemory, reason: StopReason) {
+        if memory.plan.is_empty() {
+            return;
+        }
+        self.coverage_sum += memory.plan_consumed.count_ones() as f64 / memory.plan.len() as f64;
+        if reason == StopReason::EndByte && memory.plan_used_up() {
+            self.end_used_up += 1;
+        }
+    }
+
     fn add(&mut self, answer: &str, reference: &str, reason: StopReason) {
         self.n += 1;
         match reason {

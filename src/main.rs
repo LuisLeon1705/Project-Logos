@@ -2,6 +2,7 @@ pub mod chaos_engine;
 pub mod context_tables;
 pub mod datasets;
 pub mod hdc_memory;
+pub mod plan;
 pub mod trainer;
 
 use anyhow::{Context, Result, bail};
@@ -56,7 +57,9 @@ OPCIONES
   --ronda <KB>              KB que lee cada lector antes de fusionar lo aprendido (por defecto 16)
   --mezcla <modo>           Cómo se combinan los componentes en un cerebro nuevo:
                             confianza (por defecto: un vector de pesos según el contexto más
-                            largo encontrado, cuántas veces se vio y si es respuesta), orden
+                            largo encontrado, cuántas veces se vio y si es respuesta), plan
+                            (como confianza, y además según el estado del plan de la
+                            respuesta: sin plan, pendiente o ya escrito), orden
                             (sin lo de cuántas veces), unica (un solo vector),
                             concepto (un vector por nodo conceptual) o fija (pesos originales)
   --mezcla-lr <x>           Tasa de aprendizaje de la mezcla (por defecto 0.005)
@@ -507,6 +510,12 @@ mod tests {
             .expect("unshared tables")
             .update(crate::context_tables::T_W2, 777, b'z', 1.0);
         mem1.mix_sets[5][12] = 0.625;
+        mem1.mix_sets[5][15] = 0.375; // newer component of a legacy vector: PLAN block
+        mem1.mix_sets[200][14] = 1.25; // vector beyond the first 64: PLAN block
+        std::sync::Arc::get_mut(&mut mem1.tables)
+            .expect("unshared tables")
+            .skeleton
+            .update(4242, 77, 2.0);
         let ckpt_path = std::env::temp_dir().join("logos_test_brain_unit.bin");
         mem1.save_checkpoint(&ckpt_path)?;
 
@@ -524,6 +533,34 @@ mod tests {
         assert!(lp[b'x' as usize] > lp[b'y' as usize]);
         assert!(mem2.tables.w2.log_probs(777, &mut lp) > 0);
         assert_eq!(mem2.mix_sets[5][12], 0.625);
+        assert_eq!(mem2.mix_sets[5][15], 0.375);
+        assert_eq!(mem2.mix_sets[200][14], 1.25);
+        assert_eq!(mem2.tables.skeleton.next(4242), vec![(77, 1.0)]);
+        // "miau" (4 bytes, a content word) was the answer: it is in the lexicon now.
+        let miau = crate::plan::keyword_id(b"miau");
+        assert!(mem2.tables.lexicon.get(miau).is_some());
+        Ok(())
+    }
+
+    /// With the plan mixer, only the vector of the current plan state learns: while there is
+    /// no plan, the vectors for a pending or used-up plan stay untouched.
+    #[test]
+    fn test_plan_mixer_only_updates_current_state() -> Result<()> {
+        let mut mem = HdcMemory::with_table_divisor(Device::Cpu, 1024)?;
+        mem.mixer_mode = hdc_memory::MixerMode::Plan;
+        let mut scores = mem.component_scores(&mem.active_context, &mem.global_inertial_field, &mem.history);
+        scores.c[14][b'a' as usize] = 3.0; // a component that favors the true byte
+        scores.plan_set = 7 * 4; // conf_set 7, state 0 = no plan
+        let before = mem.mix_sets.clone();
+        let pots = HdcMemory::mix_components(&scores, &mem.active_mix(&scores));
+        mem.update_mixer(&scores, &pots, b'a');
+        for (s, (old, new)) in before.iter().zip(mem.mix_sets.iter()).enumerate() {
+            if s == 28 {
+                assert_ne!(old, new, "the no-plan vector learns");
+            } else {
+                assert_eq!(old, new, "vector {s} must not change");
+            }
+        }
         Ok(())
     }
 
