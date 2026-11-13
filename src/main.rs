@@ -1,6 +1,8 @@
 pub mod chaos_engine;
 pub mod context_tables;
 pub mod datasets;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod hdc_memory;
 pub mod trainer;
 
@@ -98,6 +100,8 @@ struct Cli {
     mezcla_lr: Option<f32>,
     temperatura: Option<f32>,
     apagar: Vec<String>,
+    flujos: Vec<usize>,
+    tf32: bool,
     largo: Option<usize>,
     detalles: bool,
     cerebro: Option<PathBuf>,
@@ -145,6 +149,14 @@ fn parse_cli() -> Result<Cli> {
                         .with_context(|| format!("Modo de mezcla desconocido: {}", v))?,
                 );
             }
+            "--flujos" => {
+                cli.flujos = value(&mut i, a)?
+                    .split(',')
+                    .map(|x| x.trim().parse::<usize>())
+                    .collect::<std::result::Result<_, _>>()
+                    .context("--flujos")?
+            }
+            "--tf32" => cli.tf32 = true,
             "--apagar" => cli.apagar = value(&mut i, a)?.split(',').map(|x| x.trim().to_string()).collect(),
             "--temperatura" => cli.temperatura = Some(value(&mut i, a)?.parse().context("--temperatura")?),
             "--mezcla-lr" => cli.mezcla_lr = Some(value(&mut i, a)?.parse().context("--mezcla-lr")?),
@@ -383,6 +395,102 @@ fn cmd_medir(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "gpu"))]
+fn cmd_medir_gpu(_cli: &Cli) -> Result<()> {
+    bail!("Este binario no tiene GPU. Compila con: cargo build --release --features gpu")
+}
+
+/// Mide el paso denso en la GPU con B flujos y el coste por byte de la parte que queda en la CPU,
+/// y estima la velocidad del entrenamiento híbrido.
+#[cfg(feature = "gpu")]
+fn cmd_medir_gpu(cli: &Cli) -> Result<()> {
+    use std::time::Instant;
+    let mut sources = open_sources(cli)?;
+    let mut data: Vec<u8> = Vec::new();
+    'fill: loop {
+        for ws in sources.iter_mut() {
+            if let Some(sample) = ws.source.next_training_sample()? {
+                data.extend(sample.bytes());
+            }
+            if data.len() >= 12_000 {
+                break 'fill;
+            }
+        }
+    }
+    let threads = cli.hilos.unwrap_or_else(default_workers).max(1);
+
+    // 1. CPU: lo que se queda en la CPU (tablas, mezcla, plasticidad de las tablas) con el
+    //    cerebro guardado si existe, para que las tablas tengan su tamaño y su contenido reales.
+    println!("==========================================================================================");
+    println!("  PARTE CPU (tablas de contexto, mezcla y su plasticidad), un flujo");
+    let cfg = trainer_config(cli);
+    let mut cpu_t = new_trainer(cli)?;
+    if cfg.checkpoint_path.exists() {
+        println!("  cargando {} ...", cfg.checkpoint_path.display());
+        cpu_t.load_checkpoint_if_present()?;
+    }
+    let cpu_us = cpu_t.benchmark_cpu_side(&data[..6000], 2000);
+    drop(cpu_t);
+
+    // 2. GPU: paso denso de B flujos.
+    let memory = HdcMemory::with_table_divisor(select_compute_device(), 64)?;
+    let list = if cli.flujos.is_empty() { vec![1, 8, 64, 256, 512, 1024, 2048, 4096] } else { cli.flujos.clone() };
+    println!("==========================================================================================");
+    println!("  PARTE GPU (densa: 8192 dimensiones, 10 cadenas, 64 nodos, proyección) — GEMM en {}",
+        if cli.tf32 { "TF32 (tensor cores)" } else { "FP32" });
+    println!("  {:>6} {:>12} {:>14} {:>16} | {:>22} {:>12}", "B", "µs/paso GPU", "µs/byte-flujo", "B/s solo GPU", "µs/paso con transfer.", "B/s híbrido*");
+    for &b in &list {
+        let chaos: Vec<ChaosEngine> = (0..b).map(|k| ChaosEngine::with_seed(1 + k as u128)).collect();
+        let mut g = gpu::GpuDense::new(&memory, &chaos, cli.tf32)?;
+        drop(chaos);
+        let depth = vec![0i32; b * 3];
+        let target_at = |t: usize| -> Vec<u8> { (0..b).map(|s| data[(t * 7 + s * 131) % data.len()]).collect() };
+        for t in 0..5 {
+            g.launch_projection()?;
+            g.use_hdc_as_potentials()?;
+            g.upload_step_inputs(&target_at(t), &depth)?;
+            g.launch_step()?;
+        }
+        g.synchronize()?;
+        let steps = if b <= 64 { 300 } else if b <= 1024 { 60 } else { 20 };
+        let targets: Vec<Vec<u8>> = (0..steps).map(|t| target_at(t + 5)).collect();
+        let t0 = Instant::now();
+        for tg in &targets {
+            g.launch_projection()?;
+            g.use_hdc_as_potentials()?;
+            g.upload_step_inputs(tg, &depth)?;
+            g.launch_step()?;
+        }
+        g.synchronize()?;
+        let gpu_us = t0.elapsed().as_secs_f64() * 1e6 / steps as f64;
+        // Con las transferencias de un paso real: bajar la lectura HDC, subir las potencias,
+        // bajar los bytes emitidos y los escalares (fricción, ganancia) para la CPU.
+        let t1 = Instant::now();
+        for tg in &targets {
+            let hdc = g.hdc_readout()?;
+            g.step(&hdc, tg, &depth)?;
+            let e = g.emitted()?;
+            let sc = g.scalars()?;
+            std::hint::black_box((e, sc));
+        }
+        let full_us = t1.elapsed().as_secs_f64() * 1e6 / steps as f64;
+        // Híbrido sin solapar: la CPU reparte los B flujos entre sus hilos en cada paso.
+        let hybrid_us = full_us + cpu_us * b as f64 / threads as f64;
+        println!(
+            "  {:>6} {:>12.1} {:>14.2} {:>16.0} | {:>22.1} {:>12.0}",
+            b,
+            gpu_us,
+            gpu_us / b as f64,
+            b as f64 * 1e6 / gpu_us,
+            full_us,
+            b as f64 * 1e6 / hybrid_us
+        );
+    }
+    println!("  * híbrido = B / (paso GPU con transferencias + {:.1} µs de CPU por flujo / {} hilos), sin solapar CPU y GPU.", cpu_us, threads);
+    println!("    Solapándolas (mitad de los flujos en cada una) el techo es el mayor de los dos tiempos.");
+    Ok(())
+}
+
 fn cmd_estado(cli: &Cli) -> Result<()> {
     let cfg = trainer_config(cli);
     println!("CEREBRO");
@@ -469,6 +577,7 @@ fn run() -> Result<()> {
         }
         "estado" => cmd_estado(&cli),
         "medir" => cmd_medir(&cli),
+        "medir-gpu" => cmd_medir_gpu(&cli),
         other => bail!("Comando desconocido: '{}'. Usa `logos ayuda`.", other),
     }
 }

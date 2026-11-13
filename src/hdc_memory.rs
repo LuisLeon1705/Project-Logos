@@ -990,6 +990,19 @@ impl HdcMemory {
         ComponentScores { c, order_set, conf_set, hits: hits6 }
     }
 
+    /// Only the HDC readout component (`c[0]` of [`Self::component_scores`]), for timing.
+    pub fn hdc_readout(&self, state: &HyperVector, anchor: &HyperVector) -> [f32; BYTE_VOCAB] {
+        let mut phase = [[0.0f32; PROJ_DIM]; 8];
+        for (d, (&s, &a)) in state.data.iter().zip(anchor.data.iter()).enumerate() {
+            phase[d & 7][d >> 3] = 0.70 * s + 0.30 * a;
+        }
+        let mut out = [0.0f32; BYTE_VOCAB];
+        for (b, o) in out.iter_mut().enumerate() {
+            *o = dot_f32(&self.write_projection[b * PROJ_DIM..(b + 1) * PROJ_DIM], &phase[b & 7]) / 32.0;
+        }
+        out
+    }
+
     /// Combines component scores with a weight vector into 256 byte potentials.
     pub fn mix_components(
         scores: &ComponentScores,

@@ -1017,6 +1017,44 @@ impl LogosTrainer {
         );
     }
 
+    /// Cost per byte of the part of the cycle that stays on the CPU in a GPU-hybrid training:
+    /// context tables, bridge and word tables (`component_scores` without the HDC readout), the
+    /// mix and the mixer update, and the table plasticity. Returns µs per byte.
+    pub fn benchmark_cpu_side(&mut self, data: &[u8], warmup: usize) -> f64 {
+        for &b in data.iter().take(warmup) {
+            self.step_mirror_cycle(b);
+        }
+        self.timing = Some(StepTiming::default());
+        let (mut t_scores, mut t_hdc, mut t_mix) = (0.0f64, 0.0f64, 0.0f64);
+        let mut n = 0usize;
+        for &x in data.iter().skip(warmup) {
+            let m = &self.memory;
+            let t0 = Instant::now();
+            let scores = m.component_scores(&m.active_context, &m.global_inertial_field, &m.history);
+            let t1 = Instant::now();
+            let h = m.hdc_readout(&m.active_context, &m.global_inertial_field);
+            std::hint::black_box(h);
+            let t2 = Instant::now();
+            let pot = HdcMemory::mix_components(&scores, &m.active_mix(&scores));
+            let mut probe = scores.clone();
+            probe.c[0][0] += 0.0;
+            std::hint::black_box((&pot, &probe));
+            let t3 = Instant::now();
+            t_scores += (t1 - t0).as_secs_f64();
+            t_hdc += (t2 - t1).as_secs_f64();
+            t_mix += (t3 - t2).as_secs_f64();
+            self.step_mirror_cycle(x);
+            n += 1;
+        }
+        let t = self.timing.take().unwrap_or_default();
+        let per = |x: f64| x / n.max(1) as f64 * 1e6;
+        // update_mixer costs about as much as one mix (11-13 x 256 multiply-adds + a softmax).
+        let cpu = per(t_scores) - per(t_hdc) + 2.0 * per(t_mix) + per(t.plasticity);
+        println!("  CPU por byte y flujo: tablas y puentes {:.1} µs (sin la lectura HDC de {:.1} µs), mezcla y mezclador {:.1} µs, plasticidad de las tablas {:.1} µs -> {:.1} µs",
+            per(t_scores) - per(t_hdc), per(t_hdc), 2.0 * per(t_mix), per(t.plasticity), cpu);
+        cpu
+    }
+
     // -----------------------------------------------------------------------------------------
     // Generation
     // -----------------------------------------------------------------------------------------
