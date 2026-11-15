@@ -61,7 +61,7 @@ pub struct TrainLimits {
 impl TrainLimits {
     /// Fraction of the session already done (bytes or time, whichever is further along), or 1
     /// when the session has no limit.
-    fn progress(&self, bytes: u64, elapsed: Duration) -> f64 {
+    pub(crate) fn progress(&self, bytes: u64, elapsed: Duration) -> f64 {
         let mut p: Option<f64> = None;
         if let Some(m) = self.max_bytes {
             p = Some(bytes as f64 / m.max(1) as f64);
@@ -402,6 +402,7 @@ impl LogosTrainer {
         workers: usize,
         round_bytes: usize,
         seed: u64,
+        exact_round: Option<usize>,
     ) -> Result<()> {
         let workers = workers.max(1);
         self.memory.learning_enabled = true;
@@ -419,11 +420,17 @@ impl LogosTrainer {
         let placeholder = Arc::new(ContextTables::new(1 << 16));
 
         println!("==========================================================================================");
-        println!(
-            "  PROJECT-LOGOS :: ENTRENAMIENTO EN PARALELO ({} lectores, rondas de {} KB por lector)",
-            workers,
-            round_bytes / 1024
-        );
+        match exact_round {
+            Some(n) => println!(
+                "  PROJECT-LOGOS :: ENTRENAMIENTO EN PARALELO ({} lectores, rondas de {} bytes por lector; las muestras continúan entre rondas)",
+                workers, n
+            ),
+            None => println!(
+                "  PROJECT-LOGOS :: ENTRENAMIENTO EN PARALELO ({} lectores, rondas de {} KB por lector)",
+                workers,
+                round_bytes / 1024
+            ),
+        }
         println!(
             "  Cerebro: '{}' | Ctrl+C guarda y sale",
             self.config.checkpoint_path.display()
@@ -445,6 +452,8 @@ impl LogosTrainer {
         let mut next_telemetry = self.config.telemetry_interval as u64;
         let mut cursor = MixCursor::new(sources);
         let mut merge_time = 0.0f64;
+        // With exact rounds, the bytes of each reader's current sample that it has not read yet.
+        let mut carry: Vec<Vec<u8>> = vec![Vec::new(); workers];
 
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -454,25 +463,42 @@ impl LogosTrainer {
             if limits.max_duration.is_some_and(|d| start.elapsed() >= d) {
                 break;
             }
+            let per_round = exact_round.unwrap_or(round_bytes);
             let budget = match limits.max_bytes {
                 Some(m) if session_bytes >= m => break,
-                Some(m) => (((m - session_bytes) as usize).div_ceil(workers)).min(round_bytes),
-                None => round_bytes,
+                Some(m) => (((m - session_bytes) as usize).div_ceil(workers)).min(per_round),
+                None => per_round,
             };
 
-            // 1. Hand out this round's samples, following the dataset weights.
-            let mut batches: Vec<Vec<String>> = vec![Vec::new(); workers];
+            // 1. Hand out this round's bytes, following the dataset weights: whole samples
+            //    (about `round_bytes` per reader), or exactly `exact_round` bytes per reader,
+            //    each reader continuing its sample in the next round.
+            let mut batches: Vec<Vec<u8>> = vec![Vec::new(); workers];
             let mut handed_out = session_bytes;
-            for batch in batches.iter_mut() {
-                let mut bytes = 0usize;
-                while bytes < budget {
-                    let progress = limits.progress(handed_out, start.elapsed());
-                    let Some(sample) = next_mixed_sample(sources, &mut cursor, progress)? else {
-                        break;
-                    };
-                    bytes += sample.len();
-                    handed_out += sample.len() as u64;
-                    batch.push(sample);
+            for (k, batch) in batches.iter_mut().enumerate() {
+                match exact_round {
+                    Some(_) => {
+                        while carry[k].len() < budget {
+                            let progress = limits.progress(handed_out, start.elapsed());
+                            let Some(sample) = next_mixed_sample(sources, &mut cursor, progress)? else {
+                                break;
+                            };
+                            handed_out += sample.len() as u64;
+                            carry[k].extend_from_slice(sample.as_bytes());
+                        }
+                        let take = budget.min(carry[k].len());
+                        batch.extend(carry[k].drain(..take));
+                    }
+                    None => {
+                        while batch.len() < budget {
+                            let progress = limits.progress(handed_out, start.elapsed());
+                            let Some(sample) = next_mixed_sample(sources, &mut cursor, progress)? else {
+                                break;
+                            };
+                            handed_out += sample.len() as u64;
+                            batch.extend_from_slice(sample.as_bytes());
+                        }
+                    }
                 }
             }
 
@@ -492,14 +518,12 @@ impl LogosTrainer {
                             .stack_size(64 * 1024 * 1024)
                             .spawn_scoped(scope, move || {
                                 let mut n = 0u64;
-                                for sample in batch {
-                                    if stop_ref.load(Ordering::Relaxed) {
+                                for &byte in batch {
+                                    if n % 4096 == 0 && stop_ref.load(Ordering::Relaxed) {
                                         break;
                                     }
-                                    for byte in sample.bytes() {
-                                        reader.step_mirror_cycle(byte);
-                                        n += 1;
-                                    }
+                                    reader.step_mirror_cycle(byte);
+                                    n += 1;
                                 }
                                 n
                             })
@@ -524,7 +548,7 @@ impl LogosTrainer {
                     .expect("las tablas siguen compartidas al fusionar")
                     .apply_logs(&log_refs);
                 let refs: Vec<&HdcMemory> = readers.iter().map(|r| &r.memory).collect();
-                self.memory.merge_learning(&refs);
+                self.memory.merge_learning(&refs, processed.iter().sum::<u64>());
                 for (r, mut log) in readers.iter_mut().zip(logs) {
                     log.clear();
                     r.memory.table_log = Some(log);
@@ -595,7 +619,7 @@ impl LogosTrainer {
         Ok(())
     }
 
-    fn save_all(
+    pub(crate) fn save_all(
         &self,
         sources: &[WeightedSource],
         session_bytes: u64,
@@ -1092,6 +1116,44 @@ impl LogosTrainer {
         );
     }
 
+    /// Cost per byte of the part of the cycle that stays on the CPU in a GPU-hybrid training:
+    /// context tables, bridge and word tables (`component_scores` without the HDC readout), the
+    /// mix and the mixer update, and the table plasticity. Returns µs per byte.
+    pub fn benchmark_cpu_side(&mut self, data: &[u8], warmup: usize) -> f64 {
+        for &b in data.iter().take(warmup) {
+            self.step_mirror_cycle(b);
+        }
+        self.timing = Some(StepTiming::default());
+        let (mut t_scores, mut t_hdc, mut t_mix) = (0.0f64, 0.0f64, 0.0f64);
+        let mut n = 0usize;
+        for &x in data.iter().skip(warmup) {
+            let m = &self.memory;
+            let t0 = Instant::now();
+            let scores = m.component_scores(&m.active_context, &m.global_inertial_field, &m.history);
+            let t1 = Instant::now();
+            let h = m.hdc_readout(&m.active_context, &m.global_inertial_field);
+            std::hint::black_box(h);
+            let t2 = Instant::now();
+            let pot = HdcMemory::mix_components(&scores, &m.active_mix(&scores));
+            let mut probe = scores.clone();
+            probe.c[0][0] += 0.0;
+            std::hint::black_box((&pot, &probe));
+            let t3 = Instant::now();
+            t_scores += (t1 - t0).as_secs_f64();
+            t_hdc += (t2 - t1).as_secs_f64();
+            t_mix += (t3 - t2).as_secs_f64();
+            self.step_mirror_cycle(x);
+            n += 1;
+        }
+        let t = self.timing.take().unwrap_or_default();
+        let per = |x: f64| x / n.max(1) as f64 * 1e6;
+        // update_mixer costs about as much as one mix (11-13 x 256 multiply-adds + a softmax).
+        let cpu = per(t_scores) - per(t_hdc) + 2.0 * per(t_mix) + per(t.plasticity);
+        println!("  CPU por byte y flujo: tablas y puentes {:.1} µs (sin la lectura HDC de {:.1} µs), mezcla y mezclador {:.1} µs, plasticidad de las tablas {:.1} µs -> {:.1} µs",
+            per(t_scores) - per(t_hdc), per(t_hdc), 2.0 * per(t_mix), per(t.plasticity), cpu);
+        cpu
+    }
+
     // -----------------------------------------------------------------------------------------
     // Generation
     // -----------------------------------------------------------------------------------------
@@ -1359,14 +1421,14 @@ impl LogosTrainer {
 
 /// Position in the weighted round-robin over the datasets, and how many bytes each dataset
 /// may still give in this session (`None` = no pass limit).
-struct MixCursor {
+pub(crate) struct MixCursor {
     source: usize,
     taken: usize,
     budgets: Vec<Option<u64>>,
 }
 
 impl MixCursor {
-    fn new(sources: &[WeightedSource]) -> Self {
+    pub(crate) fn new(sources: &[WeightedSource]) -> Self {
         Self {
             source: 0,
             taken: 0,
@@ -1401,7 +1463,7 @@ fn pass_budget_note(source: &SampleSource) -> String {
 /// Next training sample of the mix: `weight` samples from each dataset in turn, skipping
 /// datasets that used up their passes or are ahead of their pace. If every dataset is ahead
 /// of its pace, the pace is ignored for this sample. `None` when every dataset is used up.
-fn next_mixed_sample(
+pub(crate) fn next_mixed_sample(
     sources: &mut [WeightedSource],
     cursor: &mut MixCursor,
     progress: f64,

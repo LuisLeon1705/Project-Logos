@@ -6,13 +6,17 @@ Todos los comandos se escriben en **PowerShell** dentro de la carpeta del proyec
 
 ## 1. Receta para entrenar el cerebro completo (lo de mañana)
 
+**Con GPU NVIDIA:** doble clic en `entrenar_235mb_gpu.bat`: lo mismo en ~35 min en vez de ~1.5 h, y con mejor generación (ver EXPLICACION.md, sección 9).
+
+**Lo más fácil:** doble clic en `entrenar_235mb.bat` (en la carpeta del proyecto). Entrena desde cero, evalúa y guarda la evaluación en `checkpoints\evaluacion_235mb.txt`. Si ya hay un cerebro, pregunta antes de sustituirlo. Hace exactamente lo mismo que los comandos de abajo.
+
 ```powershell
 .\logos entrenar --desde-cero --bytes 235000000 --semilla 1 --telemetria 20000000
 .\logos evaluar --semilla 1
 ```
 
 - Tarda de **2.5 a 3 horas** (unos 25 000–35 000 bytes/s con 8 lectores) más ~2 minutos de evaluación.
-- Usa **unos 5.5 GB de RAM** y escribe `checkpoints\logos_brain.bin` (**~5.2 GB**) cada 10 minutos y al terminar. Al guardar necesita otros ~5.2 GB libres de forma temporal (escribe un `.tmp` y luego lo renombra).
+- Usa **unos 9 GB de RAM** y escribe `checkpoints\logos_brain.bin` (**~8.7 GB**) cada 10 minutos y al terminar. Al guardar necesita otros ~8.7 GB libres de forma temporal (escribe un `.tmp` y luego lo renombra).
 - `--semilla 1` hace que el resultado sea reproducible y comparable con las cifras de la documentación.
 - `--telemetria 20000000` imprime un informe cada 20 MB. El valor por defecto (20 000 bytes) llena la pantalla.
 - **Ctrl+C** guarda y sale. Para continuar, repite el comando **sin** `--desde-cero`: retoma el cerebro guardado y el progreso de cada dataset.
@@ -61,13 +65,15 @@ Para seguir entrenando un cerebro que ya existe (más datos, otra sesión):
 | `--guardar-cada <min>` | entrenar | Minutos entre guardados automáticos (por defecto 10). |
 | `--telemetria <bytes>` | entrenar | Bytes entre informes (por defecto 20 000; recomendado 20 000 000). |
 | `--hilos <N>` | entrenar | Lectores en paralelo (por defecto: núcleos físicos, 8 en un 5800X). `1` = entrenamiento secuencial. |
-| `--ronda <KB>` | entrenar | KB que lee cada lector antes de juntar lo aprendido (por defecto 16). |
+| `--ronda <KB>` | entrenar | Modo anterior: cada lector lee muestras enteras hasta unos KB antes de juntar lo aprendido (antes, 16 por defecto). |
 | `--semilla <N>` | entrenar, evaluar | Semilla fija del enjambre caótico: resultados reproducibles. |
 | `--mezcla <modo>` | entrenar (cerebro nuevo) | Cómo se combinan los componentes: `confianza` (por defecto), `orden`, `unica`, `concepto` o `fija`. Un cerebro ya entrenado conserva el modo con que se creó. Ver [EXPLICACION.md](EXPLICACION.md#7-la-mezcla-aprendida). |
 | `--mezcla-lr <x>` | entrenar (cerebro nuevo) | Tasa de aprendizaje de la mezcla (por defecto 0.005). |
 | `--muestras <N>` | evaluar | Muestras reservadas por dataset (por defecto 30). |
 | `--largo <N>` | chat, preguntar, continuar | Bytes máximos de respuesta (chat/preguntar 800, continuar 400). Termina antes si el modelo emite su fin de turno o empieza otro (` R: ` o ` P: `). |
 | `--apagar <a,b>` | evaluar, chat, preguntar, continuar | Apaga componentes al predecir, para medir cuánto aportan (nombres: hdc, 1B, 2B, 4B, 7B, 12B, 24B, 48B, puente, sintaxis, habituacion, pal2, palP). |
+| `--gpu` | entrenar | Entrenamiento híbrido CPU + GPU (binario compilado con `--features gpu`): `--flujos N` flujos sincronizados (por defecto 512), `--ronda-bytes` = pasos entre fusiones de las tablas (por defecto 64), `--tf32` usa los tensor cores (1–5 % más rápido). ~123 000 B/s con una RTX 3070 y 512 flujos. `--solapar` solapa CPU y GPU en dos mitades (medido: más lento). |
+| `--ronda-bytes <N>` | entrenar | Bytes que lee cada lector antes de fusionar (**por defecto 2048**); continúa su muestra en la ronda siguiente. Con muchos lectores (`--hilos 256 --ronda-bytes 64`) emula el entrenamiento sincronizado de la GPU. |
 | `--temperatura <x>` | chat, preguntar, continuar | 0 (por defecto) = siempre el byte más probable. Mayor que 0 = elige al azar, de forma determinista, según la probabilidad. Valores útiles: 0.5–0.8; desde ~1.5 sale texto roto. |
 | `--detalles` | chat, preguntar | Muestra qué palabras de la pregunta reconoció y cuánto pesa cada una. |
 | `--cerebro <ruta>` | todos | Archivo del cerebro (por defecto `checkpoints\logos_brain.bin`). Su progreso se guarda al lado como `<nombre>.progreso.json`. |
@@ -134,7 +140,8 @@ Formatos: `instrucciones_json`, `explicacion_codigo_json`, `humaneval_jsonl`, `c
 
 | Ruta | Qué es |
 | :--- | :--- |
-| `checkpoints\logos_brain.bin` | El cerebro (formato `LOGOS_V6`, ~5.2 GB). |
+| `checkpoints\logos_brain.bin` | El cerebro (formato `LOGOS_V6`, ~8.7 GB). |
+| `checkpoints\evaluacion_235mb.txt` | La evaluación que deja `entrenar_235mb.bat`. |
 | `checkpoints\progreso.json` | Cuántas muestras se leyeron de cada dataset (para continuar). |
 | `checkpoints\logos_progress.log` | Registro de los informes de entrenamiento. |
 | `checkpoints\referencia_2mb.bin` | Cerebro de 2 MB con semilla 1 para comparar cambios (1.906 BPB). |

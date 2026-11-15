@@ -22,20 +22,20 @@ Comparado con un LLM pequeño entrenado con los mismos datos, Logos predice peor
 ### Lo que ya tiene a favor (medido)
 
 - **Aprende rápido con pocos datos.** Con 20 MB llega a 1.57 bits por byte y con 235 MB a 1.50 en texto que nunca vio, frente a 4.2 de deflate. Un compresor de mezcla de contextos clásico se mueve en ese mismo orden en texto parecido.
-- **Escala con los datos, por fin.** Con las tablas dispersas pasa de 1.906 BPB (2 MB) a 1.568 (20 MB) y 1.498 (235 MB). Antes empeoraba al crecer.
+- **Escala con los datos, por fin.** Con las tablas dispersas pasa de 1.906 BPB (2 MB) a 1.568 (20 MB) y 1.432 (235 MB). Antes empeoraba al crecer.
 - **Aprende en línea.** No hay separación entre entrenar y usar: cada byte leído actualiza el modelo al momento. Ningún LLM hace esto de forma barata.
-- **Todo en CPU**, con ~5.5 GB de RAM, a 25 000–35 000 bytes/s en un Ryzen de 8 núcleos.
+- **Todo en CPU**, con ~9 GB de RAM, a 25 000–35 000 bytes/s en un Ryzen de 8 núcleos.
 - **Interpretable.** Se puede preguntar "¿qué vino después de este contexto y cuántas veces?" y obtener la respuesta exacta.
 - **Determinista y reproducible** con `--semilla`.
 
 ### Hacia dónde puede crecer
 
 1. **Compresor de propósito específico.** Si se añade un codificador aritmético, el modelo ya es un compresor: 1.57 BPB frente a 4.2 de deflate en el tipo de texto con el que se entrenó. Es el uso más directo y medible.
-2. **Más capacidad.** Con 235 MB las tablas de 24 y 48 bytes ya están al 100 % y el puente al 98 %. La máquina tiene 48 GB, así que se puede subir el presupuesto a 8–16 GB.
+2. **Más capacidad.** Con 235 MB y 4 GiB, las tablas de 24 y 48 bytes se llenaban al 100 % y el puente al 98 %. Ahora son 8.2 GiB, repartidos hacia los órdenes largos; la máquina tiene 48 GB, así que aún se puede subir más si vuelven a llenarse.
 3. **Aprender durante el chat.** Activar el aprendizaje mientras conversa: el modelo se adaptaría al vocabulario y estilo de cada usuario sin reentrenar.
 4. **Más etapas de mezcla.** Lo estándar en PAQ: un segundo mezclador o una corrección final de probabilidades (SSE/APM). Normalmente vale 3–8 % más.
 5. **Más y mejores datos en español.** Ahora la mayoría es inglés (oasst1, TinyStories) y hay muy poco código Rust (0.6 MB).
-6. **GPU** para entrenar con miles de flujos a la vez (hay un diseño en otra rama, hecho para las tablas V5; habría que adaptarlo).
+6. **GPU.** Hay un prototipo verificado (`logos medir-gpu`, feature `gpu`): calcula lo mismo que la CPU y, con 256–4 096 flujos a la vez, entrenaría unas 3 veces más rápido (~105 000–125 000 B/s). Pero entrenar con tantos flujos empeora el modelo: con 256, +0.10 BPB y solo el 10 % de las respuestas terminan solas. Antes de usarla hay que conseguir que entrenar con muchos flujos no pierda calidad. Los tensor cores apenas ayudan (1–5 %): el cuello de botella es el ancho de banda de memoria, no las multiplicaciones de matrices.
 
 ---
 
@@ -74,7 +74,7 @@ Comparado con un LLM pequeño entrenado con los mismos datos, Logos predice peor
 10. **TinyStories pesa mucho.** Con 2.2 GB, es casi todo lo que queda cuando los datasets pequeños terminan sus vueltas. Si se entrena mucho más de 235 MB, el modelo se irá pareciendo cada vez más a un generador de cuentos en inglés. Se ajusta con `peso` en `datasets.json`. Subir `max_vueltas` no es la solución: repetir datos empeora la evaluación (ver EXPLICACION.md, sección 10).
 11. **Lento para datasets grandes.** A ~30 000 B/s, TinyStories completo tardaría ~20 horas. El enjambre de 10 cadenas y los 64 nodos se llevan el 90 % del tiempo y aportan poco a la predicción.
 12. **Los lectores no ven sus propios cambios en la ronda.** Durante sus 16 KB cada lector predice con las tablas del principio de la ronda. Se esperaba un efecto pequeño; no se midió por separado.
-13. **Checkpoints grandes.** 5.2 GB cada 10 minutos, más otros 5.2 GB temporales al guardar. En un disco lento, guardar tarda varios segundos.
+13. **Checkpoints grandes.** 8.7 GB cada 10 minutos, más otros 8.7 GB temporales al guardar. En un disco lento, guardar tarda varios segundos.
 14. **Cerebros incompatibles entre versiones.** Cada cambio de formato de las tablas (V4 → V5 → V6) obliga a entrenar desde cero.
 
 ### En la medición

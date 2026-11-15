@@ -19,10 +19,14 @@ serde_json = "1.0"
 anyhow = "1.0"
 ctrlc = "3"
 flate2 = "1"
+# GPU (feature `gpu`): kernels propios compilados con NVRTC al arrancar y cuBLAS para las GEMM.
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cublas", "cuda-version-from-build-system", "fallback-dynamic-loading"] }
 
 [features]
 default = []
+# candle 0.8 no compila con CUDA 13.2 (cudarc 0.13 solo acepta 11.4-12.8); se conserva por historia.
 cuda = ["candle-core/cuda"]
+gpu = ["dep:cudarc"]
 
 [profile.release]
 opt-level = 3

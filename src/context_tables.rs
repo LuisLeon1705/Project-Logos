@@ -59,13 +59,16 @@ pub const T_WQ: usize = 9;
 pub const T_WT: usize = 10;
 pub const T_WC: usize = 11;
 
-/// Memory given to each sparse table, in MiB (4 GiB in total with the 64 MiB dense 2-byte
-/// table): 4 B, 7 B, 12 B, 24 B, 48 B and bridge. Each budget includes its admission counters.
-pub const SPARSE_BUDGET_MIB: [usize; 6] = [256, 1024, 896, 768, 512, 512];
+/// Memory given to each sparse table, in MiB: 4 B, 7 B, 12 B, 24 B, 48 B and bridge. Each
+/// budget includes its admission counters. With the word tables and the 64 MiB dense 2-byte
+/// table, 8.2 GiB. At 235 MB with the earlier 4 GiB split (256, 1024, 896, 768, 512, 512)
+/// 24 B and 48 B were 100 % full, the bridge 98 % and 12 B 79 %, while 4 B used 19 % and
+/// 7 B 27 %: the memory moved from the short orders to the long ones.
+pub const SPARSE_BUDGET_MIB: [usize; 6] = [128, 512, 1536, 1536, 1536, 1024];
 
 /// Memory of the two word tables, in MiB: last two words (`w2`) and last word + the prompt's
 /// rarest word (`wq`). They are stored in an optional block at the end of the checkpoint.
-pub const WORD_BUDGET_MIB: [usize; 2] = [512, 512];
+pub const WORD_BUDGET_MIB: [usize; 2] = [1024, 1024];
 
 /// Memory of the two tables that use the word vectors, in MiB: question topic + previous word
 /// + partial word (`wt`), and the semantic bridge, keyed by word group (`wc`).
@@ -579,7 +582,7 @@ impl TableLog {
 
 impl ContextTables {
     /// Tables with the sparse budgets of [`SPARSE_BUDGET_MIB`] divided by `divisor`
-    /// (1 = the real 4 GiB brain; tests use a small fraction).
+    /// (1 = the real 8 GiB brain; tests use a small fraction).
     pub fn new(divisor: usize) -> Self {
         let mib = |i: usize| (SPARSE_BUDGET_MIB[i] << 20) / divisor.max(1);
         Self {
