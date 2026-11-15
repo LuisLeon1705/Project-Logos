@@ -1,0 +1,4 @@
+# Usa todas las instrucciones del procesador de esta máquina (AVX2/FMA si existen).
+# El ejecutable resultante puede no funcionar en otra CPU más antigua.
+[build]
+rustflags = ["-C", "target-cpu=native"]

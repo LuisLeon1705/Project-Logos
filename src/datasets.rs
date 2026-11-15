@@ -1,0 +1,657 @@
+//! # Module: `datasets`
+//! Registro de datasets (`datasets.json`), descarga desde Hugging Face Hub (`hf-hub`) y lectura
+//! de muestras de entrenamiento en streaming, sin cargar archivos grandes enteros en memoria.
+//!
+//! Cada muestra se convierte al protocolo de bytes que entiende [`crate::hdc_memory`]:
+//! - Conversación: `P: <pregunta> R: <respuesta>` + [`END_OF_SAMPLE`].
+//! - Texto plano (cuentos, código suelto): `<texto>` + [`END_OF_SAMPLE`].
+//!
+//! Una de cada [`HOLDOUT_EVERY`] muestras de cada dataset se reserva para `logos evaluar`
+//! y nunca se usa para entrenar.
+
+use crate::hdc_memory::END_OF_SAMPLE;
+use anyhow::{Context, Result, bail};
+use hf_hub::api::sync::ApiBuilder;
+use hf_hub::{Cache, Repo, RepoType};
+use serde::Deserialize;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+/// Una de cada `HOLDOUT_EVERY` muestras queda reservada para evaluación.
+pub const HOLDOUT_EVERY: u64 = 50;
+
+/// Longitud máxima (bytes) de la pregunta de una muestra conversacional.
+const MAX_PROMPT_BYTES: usize = 600;
+/// Longitud máxima (bytes) de la respuesta de una muestra conversacional.
+const MAX_ANSWER_BYTES: usize = 2000;
+/// Longitud máxima (bytes) de una muestra de texto plano.
+const MAX_TEXT_BYTES: usize = 6000;
+
+/// `true` si la muestra número `ordinal` (posición dentro del archivo) es de evaluación.
+#[inline]
+pub fn is_holdout(ordinal: u64) -> bool {
+    ordinal % HOLDOUT_EVERY == HOLDOUT_EVERY - 1
+}
+
+/// Formato de un archivo de dataset.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Formato {
+    /// JSON (array) con `instruction`/`input`/`output`, `conversations` (ShareGPT)
+    /// o `input` con turnos `<human>:` / `<bot>:`.
+    InstruccionesJson,
+    /// JSON (array) donde `instruction` es el tema, `input` el código y `output` la explicación.
+    ExplicacionCodigoJson,
+    /// JSONL de HumanEval: `prompt` (docstring), `declaration` y `canonical_solution`.
+    HumanevalJsonl,
+    /// Texto con muestras separadas por líneas `<|endoftext|>` (TinyStories).
+    CuentosEndoftext,
+    /// Texto plano con muestras separadas por líneas en blanco.
+    Texto,
+    /// JSONL con un campo `text`, `story` o `content` por línea.
+    JsonlTexto,
+}
+
+impl Formato {
+    /// Deduce el formato de un archivo local por su extensión.
+    pub fn from_extension(path: &Path) -> Formato {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase()
+            .as_str()
+        {
+            "json" => Formato::InstruccionesJson,
+            "jsonl" => Formato::JsonlTexto,
+            _ => Formato::Texto,
+        }
+    }
+
+    /// Nombre tal como se escribe en `datasets.json`.
+    pub fn parse(s: &str) -> Option<Formato> {
+        serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
+    }
+}
+
+/// Una entrada de `datasets.json`.
+#[derive(Deserialize, Clone, Debug)]
+pub struct DatasetSpec {
+    pub nombre: String,
+    pub repo: String,
+    pub archivo: String,
+    pub formato: Formato,
+    pub grupo: String,
+    #[serde(default = "default_true")]
+    pub activo: bool,
+    #[serde(default = "default_peso")]
+    pub peso: usize,
+    #[serde(default)]
+    pub tamano_mb: Option<f64>,
+    /// Maximum passes over the file during training (0 = no limit). Without a limit the small
+    /// datasets were read 200+ times in a 235 MB run (measured) and got memorized. A second
+    /// pass already hurts: alpaca-es alone, held-out BPB 1.368 after one pass and 1.508 after
+    /// two (same contexts found, only the counts doubled: the model got overconfident).
+    #[serde(default = "default_vueltas")]
+    pub max_vueltas: u64,
+}
+
+fn default_vueltas() -> u64 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_peso() -> usize {
+    1
+}
+
+#[derive(Deserialize)]
+struct Registry {
+    datasets: Vec<DatasetSpec>,
+}
+
+/// Lee `datasets.json`.
+pub fn load_registry(path: &Path) -> Result<Vec<DatasetSpec>> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("No se pudo leer el registro de datasets {:?}", path))?;
+    let reg: Registry = serde_json::from_str(&raw)
+        .with_context(|| format!("{:?} no es un registro de datasets válido", path))?;
+    Ok(reg.datasets)
+}
+
+/// Datasets activos, opcionalmente filtrados por grupo (`chat`, `codigo`, `cuentos`, ...).
+pub fn select(specs: &[DatasetSpec], grupo: Option<&str>) -> Vec<DatasetSpec> {
+    specs
+        .iter()
+        .filter(|s| s.activo && grupo.is_none_or(|g| s.grupo.eq_ignore_ascii_case(g)))
+        .cloned()
+        .collect()
+}
+
+/// Ruta del archivo en la caché local de Hugging Face, si ya fue descargado.
+pub fn cached_path(spec: &DatasetSpec) -> Option<PathBuf> {
+    Cache::from_env()
+        .repo(Repo::new(spec.repo.clone(), RepoType::Dataset))
+        .get(&spec.archivo)
+}
+
+/// Carpeta de la caché local de Hugging Face.
+pub fn cache_dir() -> PathBuf {
+    Cache::from_env().path().clone()
+}
+
+/// Descarga (o confirma que ya están en caché) los datasets indicados.
+/// Devuelve el número de datasets que fallaron.
+pub fn download(specs: &[DatasetSpec]) -> Result<usize> {
+    if specs.is_empty() {
+        bail!("No hay datasets activos que descargar (revisa datasets.json o el filtro --grupo)");
+    }
+    let api = ApiBuilder::from_env()
+        .with_progress(true)
+        .build()
+        .context("No se pudo inicializar el cliente de Hugging Face")?;
+
+    let total_mb: f64 = specs.iter().filter_map(|s| s.tamano_mb).sum();
+    println!(
+        "Descargando {} datasets (~{:.0} MB en total) a {}",
+        specs.len(),
+        total_mb,
+        cache_dir().display()
+    );
+
+    let mut failures = 0usize;
+    for (i, spec) in specs.iter().enumerate() {
+        let size = spec
+            .tamano_mb
+            .map(|mb| format!("~{:.0} MB", mb))
+            .unwrap_or_else(|| "tamaño desconocido".to_string());
+        println!(
+            "\n[{}/{}] {} — {}/{} ({})",
+            i + 1,
+            specs.len(),
+            spec.nombre,
+            spec.repo,
+            spec.archivo,
+            size
+        );
+        if let Some(p) = cached_path(spec) {
+            println!("  ✓ ya estaba descargado: {}", p.display());
+            continue;
+        }
+        let repo = api.repo(Repo::new(spec.repo.clone(), RepoType::Dataset));
+        match repo.get(&spec.archivo) {
+            Ok(p) => println!("  ✓ descargado: {}", p.display()),
+            Err(e) => {
+                failures += 1;
+                println!("  ✗ ERROR al descargar: {}", e);
+            }
+        }
+    }
+    Ok(failures)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Conversión de registros a muestras
+// ---------------------------------------------------------------------------------------------
+
+/// Construye una muestra conversacional `P: ... R: ...` + fin de muestra.
+/// Devuelve `None` si la pregunta o la respuesta están vacías o son demasiado largas.
+pub fn format_pair(prompt: &str, answer: &str) -> Option<String> {
+    let p = collapse_whitespace(prompt).replace(char::from(END_OF_SAMPLE), "");
+    let p = p.trim();
+    let a = normalize_text(answer);
+    if p.is_empty() || a.is_empty() || p.len() > MAX_PROMPT_BYTES || a.len() > MAX_ANSWER_BYTES {
+        return None;
+    }
+    Some(format!("P: {} R: {}{}", p, a, char::from(END_OF_SAMPLE)))
+}
+
+/// Construye una muestra de texto plano + fin de muestra.
+pub fn format_text(text: &str) -> Option<String> {
+    let t = normalize_text(text);
+    if t.is_empty() || t.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    Some(format!("{}{}", t, char::from(END_OF_SAMPLE)))
+}
+
+/// Normaliza saltos de línea, tabuladores y espacios finales, y elimina el byte de fin de muestra.
+fn normalize_text(s: &str) -> String {
+    let cleaned = s
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ")
+        .replace(char::from(END_OF_SAMPLE), "");
+    let lines: Vec<&str> = cleaned.lines().map(|l| l.trim_end()).collect();
+    let mut out = String::with_capacity(cleaned.len());
+    let mut blank_run = 0;
+    for line in lines {
+        if line.is_empty() {
+            blank_run += 1;
+            if blank_run > 1 {
+                continue;
+            }
+        } else {
+            blank_run = 0;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out.trim().to_string()
+}
+
+/// Colapsa cualquier secuencia de espacios en blanco en un solo espacio.
+pub fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Deserialize)]
+struct ShareGptTurn {
+    from: Option<String>,
+    value: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InstructionRecord {
+    instruction: Option<String>,
+    input: Option<String>,
+    output: Option<String>,
+    conversations: Option<Vec<ShareGptTurn>>,
+}
+
+/// Convierte un registro de `instrucciones_json` en cero o más muestras.
+fn instruction_record_samples(rec: InstructionRecord, out: &mut Vec<String>) {
+    // 1. ShareGPT: pares humano -> asistente
+    if let Some(convs) = rec.conversations {
+        let mut last_human: Option<String> = None;
+        for turn in convs {
+            let role = turn.from.unwrap_or_default().to_lowercase();
+            let val = turn.value.unwrap_or_default();
+            if val.trim().is_empty() {
+                continue;
+            }
+            match role.as_str() {
+                "human" | "user" => last_human = Some(val),
+                "gpt" | "assistant" | "bot" => {
+                    if let Some(q) = last_human.take() {
+                        out.extend(format_pair(&q, &val));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    let instr = rec.instruction.unwrap_or_default();
+    let input = rec.input.unwrap_or_default();
+    let output = rec.output.unwrap_or_default();
+
+    // 2. OpenAssistant (h2oai): `<human>: ... <bot>: ... <human>: ...`
+    if instr.trim().is_empty() && output.trim().is_empty() && input.contains("<bot>:") {
+        for chunk in input.split("<human>:").skip(1) {
+            if let Some((q, a)) = chunk.split_once("<bot>:") {
+                out.extend(format_pair(q, a));
+            }
+        }
+        return;
+    }
+
+    // 3. Alpaca: instrucción (+ entrada) -> salida
+    if instr.trim().is_empty() || output.trim().is_empty() {
+        return;
+    }
+    let prompt = if input.trim().is_empty() {
+        instr
+    } else {
+        format!("{} {}", instr, input)
+    };
+    out.extend(format_pair(&prompt, &output));
+}
+
+#[derive(Deserialize)]
+struct HumanEvalRecord {
+    prompt: Option<String>,
+    declaration: Option<String>,
+    canonical_solution: Option<String>,
+    cannonical_solution: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TextRecord {
+    text: Option<String>,
+    story: Option<String>,
+    content: Option<String>,
+}
+
+/// Convierte una línea JSONL en muestra según el formato.
+fn jsonl_line_sample(line: &str, formato: Formato) -> Option<String> {
+    match formato {
+        Formato::HumanevalJsonl => {
+            let rec: HumanEvalRecord = serde_json::from_str(line).ok()?;
+            let doc = rec
+                .prompt?
+                .replace("/*", " ")
+                .replace("*\\", " ")
+                .replace("*/", " ");
+            let declaration = rec.declaration?;
+            let decl: Vec<&str> = declaration
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("use "))
+                .collect();
+            let sol = rec.canonical_solution.or(rec.cannonical_solution)?;
+            format_pair(&doc, &format!("{}\n{}", decl.join("\n"), sol))
+        }
+        Formato::JsonlTexto => {
+            let rec: TextRecord = serde_json::from_str(line).ok()?;
+            format_text(&rec.text.or(rec.story).or(rec.content)?)
+        }
+        _ => None,
+    }
+}
+
+/// Carga entero un archivo JSON (array) y lo convierte en muestras.
+fn load_json_samples(path: &Path, formato: Formato) -> Result<Vec<String>> {
+    let raw = fs::read_to_string(path).with_context(|| format!("No se pudo leer {:?}", path))?;
+    let mut out = Vec::new();
+    match formato {
+        Formato::InstruccionesJson => {
+            let records: Vec<InstructionRecord> = serde_json::from_str(&raw)
+                .with_context(|| format!("{:?} no es un JSON de instrucciones válido", path))?;
+            for rec in records {
+                instruction_record_samples(rec, &mut out);
+            }
+        }
+        Formato::ExplicacionCodigoJson => {
+            let records: Vec<InstructionRecord> = serde_json::from_str(&raw)
+                .with_context(|| format!("{:?} no es un JSON de código explicado válido", path))?;
+            for rec in records {
+                let tema = rec.instruction.unwrap_or_default();
+                let code = rec.input.unwrap_or_default();
+                let explain = rec.output.unwrap_or_default();
+                out.extend(format_pair(&format!("{}: {}", tema.trim(), explain), &code));
+            }
+        }
+        _ => bail!("El formato {:?} no es JSON", formato),
+    }
+    Ok(dedup_samples(out))
+}
+
+/// Quita las muestras repetidas exactas (se queda con la primera). En oasst1 cada rama de una
+/// conversación repite los turnos anteriores: el 34 % de las muestras reservadas estaban
+/// también en las de entrenamiento, y la evaluación de oasst1 salía inflada.
+fn dedup_samples(samples: Vec<String>) -> Vec<String> {
+    use std::collections::HashSet;
+    use std::hash::{Hash, Hasher};
+    let mut seen: HashSet<u64> = HashSet::with_capacity(samples.len());
+    samples
+        .into_iter()
+        .filter(|s| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            seen.insert(h.finish())
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fuentes de muestras
+// ---------------------------------------------------------------------------------------------
+
+enum SourceKind {
+    /// Archivo JSON ya convertido en memoria.
+    Memory(Vec<String>),
+    /// Archivo de texto / JSONL leído línea a línea.
+    Stream(Option<BufReader<File>>),
+}
+
+/// Fuente cíclica de muestras de un dataset (vuelve al principio al terminar).
+pub struct SampleSource {
+    pub name: String,
+    path: PathBuf,
+    formato: Formato,
+    kind: SourceKind,
+    /// Posición de la próxima muestra dentro del archivo (se reinicia al dar la vuelta).
+    ordinal: u64,
+    /// Muestras totales leídas desde el principio (incluidas vueltas y reservadas).
+    pub consumed: u64,
+    /// Número de vueltas completas al archivo.
+    pub epochs: u64,
+    /// Vueltas máximas para entrenar (0 = sin límite).
+    pub max_epochs: u64,
+    /// Bytes de texto de una vuelta completa (exacto en JSON; tamaño del archivo en streaming).
+    pass_bytes: u64,
+    /// Bytes de entrenamiento entregados en esta sesión.
+    pub session_bytes: u64,
+}
+
+impl SampleSource {
+    /// Abre un archivo como fuente de muestras.
+    pub fn open(name: &str, path: &Path, formato: Formato) -> Result<Self> {
+        let kind = match formato {
+            Formato::InstruccionesJson | Formato::ExplicacionCodigoJson => {
+                let samples = load_json_samples(path, formato)?;
+                if samples.is_empty() {
+                    bail!("{:?} no produjo ninguna muestra válida", path);
+                }
+                SourceKind::Memory(samples)
+            }
+            _ => SourceKind::Stream(None),
+        };
+        let pass_bytes = match &kind {
+            SourceKind::Memory(v) => v.iter().map(|x| x.len() as u64).sum(),
+            SourceKind::Stream(_) => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        };
+        Ok(Self {
+            name: name.to_string(),
+            path: path.to_path_buf(),
+            formato,
+            kind,
+            ordinal: 0,
+            consumed: 0,
+            epochs: 0,
+            max_epochs: 0,
+            pass_bytes,
+            session_bytes: 0,
+        })
+    }
+
+    /// Número de muestras si se conoce de antemano (solo archivos JSON).
+    pub fn known_len(&self) -> Option<usize> {
+        match &self.kind {
+            SourceKind::Memory(v) => Some(v.len()),
+            SourceKind::Stream(_) => None,
+        }
+    }
+
+    /// Siguiente muestra con su posición dentro del archivo. Da la vuelta al llegar al final.
+    pub fn next_sample(&mut self) -> Result<(u64, String)> {
+        for _attempt in 0..2 {
+            if let Some(s) = self.read_one()? {
+                let ord = self.ordinal;
+                self.ordinal += 1;
+                self.consumed += 1;
+                return Ok((ord, s));
+            }
+            // Fin del archivo: volver al principio
+            self.ordinal = 0;
+            self.epochs += 1;
+            if let SourceKind::Stream(reader) = &mut self.kind {
+                *reader = None;
+            }
+        }
+        bail!("{:?} no contiene ninguna muestra válida", self.path)
+    }
+
+    /// Bytes de entrenamiento que le quedan por dar en sus vueltas permitidas (sin las
+    /// muestras reservadas), o `None` si no tiene límite de vueltas.
+    pub fn remaining_training_bytes(&self) -> Option<u64> {
+        if self.max_epochs == 0 {
+            return None;
+        }
+        let done_in_pass = match self.known_len() {
+            Some(len) if len > 0 => self.ordinal as f64 / len as f64,
+            _ => 0.0,
+        };
+        let passes_left = (self.max_epochs as f64 - self.epochs as f64 - done_in_pass).max(0.0);
+        let train_share = 1.0 - 1.0 / HOLDOUT_EVERY as f64;
+        Some((passes_left * self.pass_bytes as f64 * train_share) as u64)
+    }
+
+    /// `true` cuando ya se dieron todas las vueltas permitidas para entrenar.
+    pub fn exhausted(&self) -> bool {
+        self.max_epochs > 0 && self.epochs >= self.max_epochs
+    }
+
+    /// Siguiente muestra de entrenamiento (salta las reservadas para evaluación), o `None`
+    /// si el dataset ya dio todas sus vueltas permitidas.
+    pub fn next_training_sample(&mut self) -> Result<Option<String>> {
+        loop {
+            if self.exhausted() {
+                return Ok(None);
+            }
+            let (ord, s) = self.next_sample()?;
+            if self.exhausted() {
+                return Ok(None);
+            }
+            if !is_holdout(ord) {
+                self.session_bytes += s.len() as u64;
+                return Ok(Some(s));
+            }
+        }
+    }
+
+    /// Avanza `n` muestras sin usarlas (para reanudar donde se dejó).
+    pub fn skip(&mut self, n: u64) -> Result<()> {
+        if let Some(len) = self.known_len() {
+            let len = len as u64;
+            self.epochs = n / len;
+            self.ordinal = n % len;
+            self.consumed = n;
+            return Ok(());
+        }
+        for _ in 0..n {
+            self.next_sample()?;
+        }
+        Ok(())
+    }
+
+    /// Lee una muestra del archivo, o `None` al llegar al final.
+    fn read_one(&mut self) -> Result<Option<String>> {
+        let formato = self.formato;
+        match &mut self.kind {
+            SourceKind::Memory(v) => Ok(v.get(self.ordinal as usize).cloned()),
+            SourceKind::Stream(reader_slot) => {
+                if reader_slot.is_none() {
+                    let f = File::open(&self.path)
+                        .with_context(|| format!("No se pudo abrir {:?}", self.path))?;
+                    *reader_slot = Some(BufReader::with_capacity(256 * 1024, f));
+                }
+                let reader = reader_slot.as_mut().expect("reader just opened");
+                read_stream_sample(reader, formato)
+            }
+        }
+    }
+}
+
+/// Lee la siguiente muestra válida de un archivo de texto o JSONL.
+fn read_stream_sample(reader: &mut BufReader<File>, formato: Formato) -> Result<Option<String>> {
+    let mut line = String::new();
+    let mut acc = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        let at_eof = n == 0;
+        let trimmed = line.trim();
+
+        match formato {
+            Formato::HumanevalJsonl | Formato::JsonlTexto => {
+                if at_eof {
+                    return Ok(None);
+                }
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(s) = jsonl_line_sample(trimmed, formato) {
+                    return Ok(Some(s));
+                }
+            }
+            _ => {
+                let is_separator = match formato {
+                    Formato::CuentosEndoftext => trimmed == "<|endoftext|>",
+                    _ => trimmed.is_empty(),
+                };
+                if at_eof || is_separator {
+                    if !acc.trim().is_empty() {
+                        if let Some(s) = format_text(&acc) {
+                            return Ok(Some(s));
+                        }
+                        acc.clear();
+                    }
+                    if at_eof {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                acc.push_str(&line);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairs_use_protocol_and_reject_empty() {
+        let s = format_pair("¿Qué es   Rust?\n", "Un lenguaje.\r\nCompilado.").unwrap();
+        assert_eq!(s, "P: ¿Qué es Rust? R: Un lenguaje.\nCompilado.\u{3}");
+        assert!(format_pair("  ", "x").is_none());
+        assert!(format_pair("x", "").is_none());
+    }
+
+    #[test]
+    fn duplicates_are_removed_in_order() {
+        let v = vec!["a".to_string(), "b".to_string(), "a".to_string(), "c".to_string()];
+        assert_eq!(dedup_samples(v), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn holdout_is_one_in_fifty() {
+        let held = (0..1000u64).filter(|&i| is_holdout(i)).count();
+        assert_eq!(held, 20);
+    }
+
+    #[test]
+    fn instruction_formats_are_detected() {
+        let mut out = Vec::new();
+        let alpaca: InstructionRecord =
+            serde_json::from_str(r#"{"instruction":"Suma","input":"2 y 2","output":"4"}"#).unwrap();
+        instruction_record_samples(alpaca, &mut out);
+        let oasst: InstructionRecord = serde_json::from_str(
+            r#"{"input":"<human>: Hola<bot>: Buenas<human>: Adiós<bot>: Chao"}"#,
+        )
+        .unwrap();
+        instruction_record_samples(oasst, &mut out);
+        let sharegpt: InstructionRecord = serde_json::from_str(
+            r#"{"conversations":[{"from":"human","value":"Hi"},{"from":"gpt","value":"Hey"}]}"#,
+        )
+        .unwrap();
+        instruction_record_samples(sharegpt, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                "P: Suma 2 y 2 R: 4\u{3}",
+                "P: Hola R: Buenas\u{3}",
+                "P: Adiós R: Chao\u{3}",
+                "P: Hi R: Hey\u{3}",
+            ]
+        );
+    }
+}

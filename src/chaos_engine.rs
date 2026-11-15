@@ -13,7 +13,7 @@
 
 use crate::hdc_memory::{BYTE_VOCAB, HDC_DIM, HdcMemory, HyperVector};
 use crossbeam::atomic::AtomicCell;
-use rayon::prelude::*;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Number of parallel chaotic chains in the Swarm ($K = 10$).
@@ -138,25 +138,38 @@ impl ChaoticChain {
         let stretch_gain = (1.05 + 0.35 * turbulence) * (self.effective_lambda as f32 / 3.8);
         let phase_cos = (self.phase_angle.cos() as f32) * 0.15;
 
-        for i in 0..HDC_DIM {
-            let folded_idx = (i + fold_shift) & (HDC_DIM - 1);
-            // Stretch current trajectory + couple to active HDC context + No-Drop inertial field
-            let stretched = stretch_gain
-                * (0.55 * self.state_hv.data[i]
-                    + 0.30 * active_context.data[i]
-                    + 0.10 * inertial_field.data[folded_idx]
-                    + 0.05 * self.state_hv.data[folded_idx]);
-
-            // Fast Baker-style tent fold in [-1, 1] without transcendental sin/tanh bottleneck
-            let folded = if stretched > 1.0 {
-                2.0 - stretched
-            } else if stretched < -1.0 {
-                -2.0 - stretched
-            } else {
-                stretched
-            };
-            let v = folded + phase_cos * active_context.data[folded_idx];
-            self.state_hv.data[i] = v / (1.0 + v.abs() * 0.35);
+        // Same in-place update as a single loop over i with folded index (i + shift) mod D:
+        // for i < D - shift the folded neighbour has not been updated yet (read the old value);
+        // for i >= D - shift it wraps to an index < shift that was already updated (new value).
+        // Splitting it into two contiguous loops lets the compiler vectorize it.
+        let shift = fold_shift;
+        let split = HDC_DIM - shift;
+        let old_state = self.state_hv.data;
+        let new_state = &mut self.state_hv.data;
+        for i in 0..split {
+            let fi = i + shift;
+            new_state[i] = chaos_cell(
+                stretch_gain,
+                phase_cos,
+                old_state[i],
+                active_context.data[i],
+                inertial_field.data[fi],
+                old_state[fi],
+                active_context.data[fi],
+            );
+        }
+        let (head, tail) = new_state.split_at_mut(split);
+        for (j, out) in tail.iter_mut().enumerate() {
+            let i = split + j;
+            *out = chaos_cell(
+                stretch_gain,
+                phase_cos,
+                old_state[i],
+                active_context.data[i],
+                inertial_field.data[j],
+                head[j],
+                active_context.data[j],
+            );
         }
 
         // 4. Compute this chain's 256-channel byte wave interference amplitude
@@ -189,7 +202,7 @@ impl ChaoticChain {
                 * exploration_scale;
 
             let chaotic_perturbation = ((local_chaotic_u as f32) - 0.5) * 2.2 * exploration_scale;
-            let b_norm = ((b as f32) * 0.049087385).sin();
+            let b_norm = BYTE_PHASE_SIN[b];
             let phase_mod =
                 ((base_cos as f32) - (base_sin as f32) * b_norm) * exploration_scale * 0.35;
 
@@ -209,6 +222,36 @@ impl ChaoticChain {
         let peak_e = (1.0 + max_amp * 0.25).max(0.01);
         self.local_coherence = ((peak_e * peak_e) / energy_sum.max(1e-6)).clamp(0.0, 1.0);
     }
+}
+
+/// `sin(b * 0.049087385)` for every byte value (constant; computed once instead of per step).
+static BYTE_PHASE_SIN: std::sync::LazyLock<[f32; BYTE_VOCAB]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|b| ((b as f32) * 0.049087385).sin()));
+
+/// One cell of the chain's stretch-and-fold update in the hyperdimensional space.
+#[inline(always)]
+fn chaos_cell(
+    stretch_gain: f32,
+    phase_cos: f32,
+    state_i: f32,
+    ctx_i: f32,
+    inertial_f: f32,
+    state_f: f32,
+    ctx_f: f32,
+) -> f32 {
+    // Stretch current trajectory + couple to active HDC context + No-Drop inertial field
+    let stretched =
+        stretch_gain * (0.55 * state_i + 0.30 * ctx_i + 0.10 * inertial_f + 0.05 * state_f);
+    // Baker-style tent fold in [-1, 1]
+    let folded = if stretched > 1.0 {
+        2.0 - stretched
+    } else if stretched < -1.0 {
+        -2.0 - stretched
+    } else {
+        stretched
+    };
+    let v = folded + phase_cos * ctx_f;
+    v / (1.0 + v.abs() * 0.35)
 }
 
 /// Telemetry & result of a 10-Chain Swarm Collapse step.
@@ -247,6 +290,11 @@ impl ChaosEngine {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0x1337_C0DE_CAFE_BEEF_u128);
+        Self::with_seed(hw_entropy_ns)
+    }
+
+    /// Creates the engine from a fixed seed so that runs are reproducible (`--semilla`).
+    pub fn with_seed(hw_entropy_ns: u128) -> Self {
 
         let chains_vec: Vec<ChaoticChain> = (0..NUM_CHAINS)
             .map(|k| ChaoticChain::new(k, hw_entropy_ns))
@@ -278,6 +326,16 @@ impl ChaosEngine {
             memory.prev2_byte,
             memory.prev_byte,
         );
+        self.collapse_from_potentials(input_byte, base_potentials, memory)
+    }
+
+    /// Same as [`Self::step_and_collapse`] but with the learned byte potentials already computed.
+    pub fn collapse_from_potentials(
+        &mut self,
+        input_byte: u8,
+        base_potentials: [f32; BYTE_VOCAB],
+        memory: &mut HdcMemory,
+    ) -> SwarmCollapseResult {
 
         let turbulence = self.turbulence_level.load();
         let coupling = self.sync_coupling.load();
@@ -291,8 +349,9 @@ impl ChaosEngine {
         let active_ctx_ref = &memory.active_context;
         let inertial_ref = &memory.global_inertial_field;
 
-        // PARALLEL EXECUTION of the 10 Chaotic Chains via Rayon
-        self.chains.par_iter_mut().for_each(|chain| {
+        // The 10 chains are independent trajectories. They run one after another: measured
+        // with `logos medir`, Rayon thread coordination cost more than it saved (Rayon por cadena: 112 µs; en dos mitades: ~95 µs; secuencial: ~78 µs).
+        for chain in self.chains.iter_mut() {
             chain.stretch_and_fold(
                 input_byte,
                 active_ctx_ref,
@@ -302,7 +361,7 @@ impl ChaosEngine {
                 mean_phase,
                 coupling,
             );
-        });
+        }
 
         // Compute Kuramoto Phase Order Parameter + Vote Consensus across the 10 chains
         let mut vote_counts = [0u8; BYTE_VOCAB];
@@ -340,15 +399,19 @@ impl ChaosEngine {
         let mut best_byte = 0u8;
         let mut best_interference = f32::NEG_INFINITY;
 
+        // Each chain's phase does not depend on the byte: compute its sin/cos once.
+        let phases: [(f32, f32); NUM_CHAINS] = std::array::from_fn(|k| {
+            let (s, c) = self.chains[k].phase_angle.sin_cos();
+            (s as f32, c as f32)
+        });
         for b in 0..BYTE_VOCAB {
             let mut real_sum = 0.0f32;
             let mut imag_sum = 0.0f32;
             let mut linear_sum = 0.0f32;
-            for ch in &self.chains {
+            for (ch, &(s, c)) in self.chains.iter().zip(phases.iter()) {
                 let amp = ch.byte_wave[b];
-                let (s, c) = ch.phase_angle.sin_cos();
-                real_sum += amp * (c as f32);
-                imag_sum += amp * (s as f32);
+                real_sum += amp * c;
+                imag_sum += amp * s;
                 linear_sum += amp;
             }
             let coherent_mag = (real_sum * real_sum + imag_sum * imag_sum).sqrt() / (NUM_CHAINS as f32);

@@ -1,0 +1,75 @@
+{
+  "_ayuda": "Lista de datasets de Hugging Face que usa Project-Logos. Para añadir uno nuevo copia un bloque y cambia repo/archivo/formato. 'activo': false lo excluye de descargar y entrenar. 'peso' = cuántas muestras aporta en cada ronda de mezcla. 'max_vueltas' = cuántas veces como máximo se recorre el archivo al entrenar (por defecto 1: una segunda vuelta empeora la evaluación; 0 = sin límite). Formatos: instrucciones_json (JSON con instruction/input/output, conversations de ShareGPT o input con <human>:/<bot>:), explicacion_codigo_json (instruction=tema, input=código, output=explicación), humaneval_jsonl (prompt/declaration/canonical_solution), cuentos_endoftext (texto separado por <|endoftext|>), texto (párrafos separados por línea en blanco), jsonl_texto (JSONL con campo text/story/content).",
+  "datasets": [
+    {
+      "nombre": "alpaca-es",
+      "repo": "bertin-project/alpaca-spanish",
+      "archivo": "alpaca_data_cleaned_spanish.json",
+      "formato": "instrucciones_json",
+      "grupo": "chat",
+      "activo": true,
+      "peso": 2,
+      "tamano_mb": 27
+    },
+    {
+      "nombre": "alpaca-gpt4-es",
+      "repo": "FreedomIntelligence/alpaca-gpt4-spanish",
+      "archivo": "alpaca-gpt4-spanish.json",
+      "formato": "instrucciones_json",
+      "grupo": "chat",
+      "activo": true,
+      "peso": 2,
+      "tamano_mb": 52
+    },
+    {
+      "nombre": "oasst1",
+      "repo": "h2oai/openassistant_oasst1",
+      "archivo": "openassistant_oasst1.json",
+      "formato": "instrucciones_json",
+      "grupo": "chat",
+      "activo": true,
+      "peso": 1,
+      "tamano_mb": 92
+    },
+    {
+      "nombre": "rust-explicado",
+      "repo": "Ak1104/Rust_Code_Explanation",
+      "archivo": "Code_explanation_dataset.json",
+      "formato": "explicacion_codigo_json",
+      "grupo": "codigo",
+      "activo": true,
+      "peso": 1,
+      "tamano_mb": 1
+    },
+    {
+      "nombre": "humaneval-rust",
+      "repo": "diversoailab/humaneval-rust",
+      "archivo": "humaneval_rust.jsonl",
+      "formato": "humaneval_jsonl",
+      "grupo": "codigo",
+      "activo": true,
+      "peso": 1,
+      "tamano_mb": 1
+    },
+    {
+      "nombre": "tinystories-valid",
+      "repo": "roneneldan/TinyStories",
+      "archivo": "TinyStoriesV2-GPT4-valid.txt",
+      "formato": "cuentos_endoftext",
+      "grupo": "cuentos",
+      "activo": true,
+      "peso": 1,
+      "tamano_mb": 23
+    },
+    {
+      "nombre": "tinystories-train",
+      "repo": "roneneldan/TinyStories",
+      "archivo": "TinyStoriesV2-GPT4-train.txt",
+      "formato": "cuentos_endoftext",
+      "grupo": "cuentos",
+      "activo": true,
+      "peso": 1,
+      "tamano_mb": 2228
+    }
+  ]
+}

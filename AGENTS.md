@@ -18,78 +18,87 @@ Cualquier modificación futura a **Project-Logos** **DEBE** respetar estrictamen
 4. **Prohibición de Poda (*No-Drop Law*):**
    - Ningún estado caótico no ganador ni byte candidato descartado se elimina silenciosamente. Siempre debe absorberse mediante [`HdcMemory::absorb_discarded_state`](src/hdc_memory.rs) o [`HdcMemory::absorb_discarded_byte`](src/hdc_memory.rs) en `global_inertial_field` ($D = 8192$), incrementando `absorbed_ghost_states`.
 5. **Motor de 10 Cadenas Caóticas Deterministas (`K = 10`, Cero `rand`):**
-   - [`ChaosEngine`](src/chaos_engine.rs) ejecuta 10 trayectorias paralelas (`Rayon`) usando mapas deterministas acoplados (Lorenz + Logístico + Tent) alimentados por la entropía del propio flujo de bytes. No se permite usar la crate `rand`.
+   - [`ChaosEngine`](src/chaos_engine.rs) ejecuta 10 trayectorias independientes usando mapas deterministas acoplados (Lorenz + Logístico + Tent) alimentados por la entropía del propio flujo de bytes. No se permite usar la crate `rand`. Se calculan en secuencia: medido con `logos medir`, repartirlas con Rayon por byte costaba más de lo que ganaba (112 µs y 95 µs frente a 78 µs).
 6. **Cero Backpropagation:**
-   - Todo ajuste de pesos ocurre en [`HdcMemory::apply_local_plasticity_full`](src/hdc_memory.rs) impulsado por las tres fuerzas de Dinámica Vital:
+   - Todo ajuste de pesos es local: [`HdcMemory::apply_local_plasticity_full`](src/hdc_memory.rs) (tablas y proyección) y [`HdcMemory::update_mixer`](src/hdc_memory.rs) (mezcla de componentes, regresión logística de una capa sobre el byte real, sin propagar gradientes a otras capas ni en el tiempo; aprobado por el usuario como compatible con esta regla). Las tres fuerzas de Dinámica Vital modulan la plasticidad:
      - Castigo por Disonancia ($\mathcal{L}_{\text{fric}}$)
      - Recompensa por Curiosidad Epistémica ($R_{\text{cur}}$)
      - Recompensa por Sincronización de Fase ($R_{\text{sync}}$)
 
 ---
 
-## 2. Mapa Detallado de la Memoria (`src/hdc_memory.rs`)
+## 2. Mapa de la Memoria (`src/hdc_memory.rs`)
 
-El archivo de checkpoint `checkpoints/logos_brain.bin` (~489 MB, formato mágico `LV5_8192`) persiste las siguientes estructuras:
+El checkpoint `checkpoints/logos_brain.bin` (formato `LOGOS_V6`, ~5.2 GB; los V2–V5 se rechazan) guarda:
 
-1. **Espacio Hiperdimensional Continuo ($D = 8192$):**
-   - `byte_basis: Vec<HyperVector>` ($256 \times 8192$): Base ortogonal determinista generada con SplitMix64.
-   - `global_inertial_field: HyperVector` ($8192$): Memoria inercial perpetua (*No-Drop Law*).
-   - `active_context: HyperVector` ($8192$) y `ngram_trace: HyperVector` ($8192$): Estado excitado actual del grafo.
-   - `concept_nodes: Vec<HyperVector>` ($64 \times 8192$): Nodos conceptuales plásticos evaluados en GPU/CPU vía `candle_core::Tensor::matmul`.
-   - `write_projection: Vec<f32>` ($256 \times 8192$): Matriz de proyección de estado HDC a los 256 canales `u8`.
+1. **Espacio hiperdimensional ($D = 8192$):** `byte_basis` (256 × 8192, SplitMix/logístico determinista), `global_inertial_field` (*No-Drop Law*), `active_context`, `ngram_trace`, `concept_nodes` (64 × 8192), `context_mean` y `write_projection` (256 × 1024: la lectura del byte `b` solo usa las dimensiones `(b & 7) + 8k`, así que solo se guardan esas).
+2. **Tablas de contexto** ([`src/context_tables.rs`](src/context_tables.rs), `HdcMemory::tables: Arc<ContextTables>`):
+   - 1 B y 2 B: densas y exactas (`CountTable`, 256 y 65 536 filas × 256 conteos; la fila se divide a la mitad al pasar de `COUNT_LIMIT` = 65 536).
+   - 4 B: `Sparse20` (cubetas de 64 B con 20 pares, 2 vías); 7 B: `Sparse9` (32 B, 9 pares, 2 vías); 12/24/48 B y puente: `Sparse4` (16 B, 4 pares, 4 vías). Presupuestos en `SPARSE_BUDGET_MIB` (4 GiB en total).
+   - Cada cubeta: huella `u16`, masa de escape `u16`, pares (byte, conteo `u16` en unidades de 1/16). Si un contexto no está, la componente es uniforme.
+   - Admisión TinyLFU: contador de 4 bits por contexto (2 hashes, mínimo, envejecimiento por mitades). Un contexto nuevo solo sustituye al más débil del conjunto si se ha visto más veces de las que este suma.
+   - Medido en 8.3 MB del corpus: 4 B tiene 170 000 contextos distintos, 12 B 4.2 M y 48 B 7.7 M; el 76–96 % de los de 12 B o más aparecen una sola vez. Las tablas densas V5 (32 768–65 536 filas) mezclaban decenas de contextos por fila.
+   - **Modelo de palabras** (tablas `w2` y `wq`, `Sparse9` de 512 MB cada una, `WORD_BUDGET_MIB`): `HdcMemory::word_keys` parte `conv_history` en palabras (alfanuméricos y bytes UTF-8, ASCII en minúsculas). `w2` = 2 palabras anteriores + palabra a medias (o el separador); `wq` = `prompt_top_word` (la palabra de la pregunta con mayor IDF) + palabra anterior + palabra a medias, solo en respuestas. Van con sus pesos de mezcla (`LEGACY_COMPONENTS` = 11) en un bloque opcional `WORD` al final del checkpoint, así cargan los cerebros anteriores. A 20 MB: BPB neutro, F1 de generación 0.017 → 0.042 (sin `pal2` 0.023, sin `palP` 0.037).
+3. **Puente conversacional por palabra** (tabla `bridge`): clave exacta = hash(palabra de la pregunta, últimos `BRIDGE_CONTEXT_BYTES` = 3 bytes de la respuesta). Al generar, votan las palabras cuya clave existe, ponderadas por su IDF aprendido (`word_df`, `conversational_samples_seen`). Si ninguna la tiene, el puente es uniforme. Si la pregunta solo tiene palabras gramaticales, se usa el hash de sus bytes crudos (nunca una constante compartida).
+4. **Componentes y mezcla:** `component_scores` calcula 13 puntuaciones por byte (`COMPONENT_NAMES`: hdc, 1B…48B, puente, sintaxis, habituación, pal2, palP) y `order_set`. `mix_sets` las combina:
+   - `MixerMode::Confianza` (por defecto): 60 vectores = `order_set` × 5 niveles de confianza del contexto más largo (`Slot::confidence`: visto < 2, 2–7 o ≥ 8 veces, con uno o varios bytes siguientes). A 20 MB: 1.543 / 1.784 frente a 1.584 / 1.832 de `Orden`, mejor en los 7 datasets.
+   - `MixerMode::Orden`: 12 vectores, según el orden más largo encontrado (ninguno/4/7/12/24/48) × dentro o fuera de una respuesta.
+   - `Unica`: un vector.
+   - `Concepto`: uno por nodo.
+   - `Fija`: `DEFAULT_MIX`, los pesos originales.
+5. **Nodos conceptuales:** compiten sobre el contexto **centrado** (`active_context - context_mean`) con penalización por frecuencia de victoria (`CONCEPT_CONSCIENCE` = 3, DeSieno 1988). Sin eso, el nodo 0 ganaba el 100 % de las veces (medido) y los otros 63 nunca aprendían.
+6. Se eliminaron `macro_sketch`, `program_cursor` y el puente antiguo indexado por (hash exacto de frase, posición en la respuesta): eran tablas de reproducción posicional, es decir, plantillas encubiertas.
 
-2. **Jerarquía de Horizontes Contextuales Multiescala (con Compuerta Consensual en 64 bits `f64`):**
-   - `byte_transition_field` (**1 byte / 8 bits**): $256 \times 256$.
-   - `trigram_sketch` (**2 bytes / 16 bits**): $4,096 \times 256$.
-   - `pentagram_sketch` (**4 bytes / 32 bits**): $32,768 \times 256$.
-   - `octagram_sketch` (**7 bytes / 56 bits**): $65,536 \times 256$.
-   - `dodeca_sketch` (**12 bytes / 96 bits**): $65,536 \times 256$.
-   - `vigesimal_sketch` (**24 bytes / 192 bits**): $65,536 \times 256$.
-   - `quadragesima_sketch` (**48 bytes / 384 bits**): $65,536 \times 256$.
-   - `macro_sketch` (**Fase estructural por concepto**): $65,536 \times 256$ (usado por `--write-snake`).
-   - `semantic_bridge_sketch` (**Puente Asociativo Conversacional Count-Min de 64 bits**): $131,072 \times 256$.
-
----
-
-## 3. Diagnóstico Técnico del Comportamiento Actual (Por qué ocurre lo que el usuario observó)
-
-Durante las pruebas interactivas con `--chat`, el usuario observó dos fenómenos clave que todo agente debe entender antes de tocar el código:
-
-### Fenómeno A: ¿Le dimos la respuesta de *Tic Tac Toe*?
-- **Sí, como par de entrenamiento en el corpus conversacional.** En [`src/conversation_corpus.rs`](src/conversation_corpus.rs) (`CONVERSATIONAL_FOUNDATION_PAIRS`) incluimos 31 pares `P: ... R: ...\n` (incluyendo `"P: Haz un juego de Tic Tac Toe R: ..."`), los cuales fueron entrenados mediante `step_mirror_cycle` junto con 150 diálogos descargados de Hugging Face (`bertin-project/alpaca-spanish` y `FreedomIntelligence/alpaca-gpt4-spanish`).
-- El modelo **no tiene un `if prompt == "Tic Tac Toe"`**, pero sí memorizó asociativamente la secuencia byte a byte de ese entrenamiento dentro de `semantic_bridge_sketch` bajo el hash de 64 bits `0x21EE017B15647C55` (correspondiente a las palabras `juego` + `tic` + `tac` + `toe`).
-
-### Fenómeno B: ¿Por qué falló `"hola, puedes hacerme una calculadora de suma?"` y por qué `"que"` imprimió un programa de ordenar vectores?
-1. **Sensibilidad del Hash Exacto de Frase (`topic_signature`):**
-   - En [`HdcMemory::flush_topic_word`](src/hdc_memory.rs#L385-L405), cada palabra que no está en `is_conversational_stopword` modifica `self.topic_signature` mediante:
-     ```rust
-     self.topic_signature = self.topic_signature.rotate_left(13) ^ h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-     ```
-   - Esto significa que `topic_signature` es un **hash exacto del conjunto ordenado de palabras del prompt**.
-   - Cuando el usuario escribió `"hola, puedes hacerme una calculadora de suma?"`, las palabras `hola`, `hacerme`, `calculadora`, `suma` produjeron el hash `0x834A39DAE25A51BF`.
-   - Como ese hash exacto jamás apareció durante el entrenamiento, `semantic_bridge_sketch` devolvió `0.0` en ambos bancos *Count-Min*, y el modelo intentó generar apoyándose únicamente en transiciones locales de N-gramas (`Construy b fn example() { fn counto gua entro de la partida: Jugador '{}' !"`).
-2. **Colisión de la Semilla Vacía al ingresar solo una *stopword* (`"que"`):**
-   - En [`is_conversational_stopword`](src/hdc_memory.rs#L1168-L1196), `"que"` es filtrada como *stopword*.
-   - Por lo tanto, al escribir solo `"que"`, `flush_topic_word` no actualizó `topic_signature`, dejándolo en su valor inicial de reinicio (`0x9E3779B97F4A7C15`).
-   - Durante el entrenamiento de `alpaca-spanish`, el último par cuyo prompt corto solo contenía palabras filtradas también dejó `topic_signature = 0x9E3779B97F4A7C15` (o colisionó con el ejemplo de `nums.sort()` / `sum`), provocando que `"que"` disparara ese bloque de código.
+**Protocolo de bytes:** conversación `P: <pregunta> R: <respuesta>` + `END_OF_SAMPLE` (0x03), texto libre `<texto>` + 0x03. El segmento de respuesta va de ` R: ` a 0x03, y el puente solo aprende dentro de él. La generación termina cuando el modelo emite 0x03.
 
 ---
 
-## 4. Hoja de Ruta para el Próximo Agente (Cómo lograr Generalización Composicional)
+## 3. Datos y comandos
 
-Para que **Project-Logos** responda a preguntas formuladas de maneras nuevas (por ejemplo, `"hola, puedes hacerme una calculadora de suma?"`) sin requerir que la frase exacta haya sido vista antes:
-
-1. **Reemplazar el XOR Global de Frase (`topic_signature`) por Superposición de Palabras Clave Individuales (*Bag-of-Words Count-Min Query*):**
-   - En lugar de consultar `semantic_bridge_sketch` con un único `topic_signature` que mezcla todas las palabras del prompt (donde una sola palabra extra como `"hola"` o `"hacerme"` cambia todo el hash), guarda una lista de los hashes de 64 bits de cada palabra significativa del prompt: `prompt_words: [u64; 8]`.
-   - En `apply_local_plasticity_full` y en `project_state_open_ended`, suma los potenciales asociativos sobre cada palabra individual $w_k \in \text{prompt\_words}$ ponderada por su rareza (IDF empírico). Así, `"hola, puedes hacerme un juego de tic tac toe"` compartirá los mismos atractores de `"tic"`, `"tac"`, `"toe"` aunque tenga palabras de saludo adicionales.
-2. **Fallback cuando `prompt_words` queda vacío (Prompts de solo *stopwords* como `"que"`):**
-   - Si al terminar `P: ... R: ` ninguna palabra superó el filtro de *stopwords*, usar el hash de los bytes crudos del prompt (`trimmed.bytes()`) en lugar de dejar la constante fija `0x9E3779B97F4A7C15`.
-3. **Ampliar `is_conversational_stopword` con verbos conversacionales de cortesía:**
-   - Añadir `"hola"`, `"puedes"`, `"podrias"`, `"hacerme"`, `"dime"`, `"por"`, `"favor"`, `"quiero"`, `"necesito"` a `is_conversational_stopword` para que las palabras de cortesía no desvíen el núcleo semántico del pedido.
-4. **Escalado del Entrenamiento en Hugging Face:**
-   - Aumentar el límite de muestras en [`Trainer::ensure_conversational_layer_trained`](src/trainer.rs) (actualmente 150 de `alpaca-spanish` + 80 de `alpaca-gpt4-spanish`) para cubrir miles de conceptos conversacionales y de programación.
+- Los datasets están en `datasets.json` (repo, archivo, formato, grupo, peso, max_vueltas). [`src/datasets.rs`](src/datasets.rs) los descarga con `hf-hub` y los lee en streaming. Los errores de descarga se informan, no se tragan, y **no hay corpus de respaldo embebido**: sin datos, `entrenar` falla con un mensaje.
+- 1 de cada 50 muestras de cada dataset (`HOLDOUT_EVERY`) se reserva para `logos evaluar` y nunca se entrena. Las muestras repetidas exactas de los JSON se eliminan al cargar (`dedup_samples`): el 34 % de las reservadas de oasst1 estaban también en entrenamiento.
+- `checkpoints/progreso.json` guarda cuántas muestras se consumieron de cada dataset para reanudar.
+- `max_vueltas` (por defecto **1**) limita cuántas veces se recorre cada dataset. Una segunda vuelta empeora: alpaca-es sola da 1.368 BPB tras una vuelta y 1.508 tras dos (mismos contextos encontrados; solo se duplican los conteos y el modelo se vuelve más confiado, temperatura 1.60 → 2.04). Con `--bytes` o `--minutos`, cada dataset reparte sus bytes permitidos a lo largo de toda la sesión (`MixCursor::ahead_of_pace`), así la mezcla es la misma del primer byte al último. Gastarlos al principio hacía que los datasets pequeños desaparecieran a mitad y el cerebro los olvidara.
+- CLI en español: `descargar`, `entrenar`, `evaluar`, `medir`, `chat`, `preguntar`, `continuar`, `estado`, `ayuda` (ver `src/main.rs`).
+- `checkpoints/referencia_2mb.bin`: cerebro V6 de 2 MB (semilla 1, 8 lectores, mezcla `orden`; 1.906 BPB) para comparar cambios con `logos evaluar --semilla 1 --muestras 30 --cerebro checkpoints/referencia_2mb.bin`. Para cambios que afecten a la escala, comparar también a 20 MB (unos 13 min).
+- Documentación para usuarios: `docs/COMANDOS.md`, `docs/EXPLICACION.md`, `docs/POTENCIAL.md`. Mantenerlas al día con cada cambio medido.
 
 ---
 
-## 5. Archivos que NO deben usarse ni re-activarse
-- `src/assistant_corpus.rs`: Archivo legado de una etapa anterior; actualmente **no está importado** en `main.rs` ni en `trainer.rs`. No re-introducir ningún clasificador de plantillas fijas.
+## 4. Historia: por qué se rehízo (noviembre de 2026)
+
+- El chat respondía bien solo a 31 pares escritos a mano (`conversation_corpus.rs`), entrenados 6 pasadas con más peso que los datos reales. `--write-snake` reproducía `snake_corpus.rs` por posición de byte. Ambos se borraron.
+- `"que"` devolvía el programa de ordenar porque en `"Ordena una lista de numeros"` **todas** las palabras estaban en la lista de stopwords (ajustada a esos pares). Su hash era la semilla vacía, igual que el de `"que"`.
+- `ensure_conversational_layer_trained` borraba el puente (`fill(0.0)`) cada vez y usaba solo 230 ejemplos de Hugging Face.
+
+## 5. Resultados medidos y hoja de ruta
+
+Historia (tablas V5, cerebros de 2 MB, BPB total / en respuestas): pesos fijos 2.791 / 2.995; **mezcla única 2.328 / 2.528**; mezcla por concepto 2.396 / 2.592. Con 400 KB el puente no aportaba (−0.01); con 2 MB sí (+0.09 en respuestas). Velocidad: 925 → 137 µs/byte.
+
+1. Medir siempre con `logos evaluar` (BPB y ablación) antes y después de cada cambio; conservar solo lo que mejore.
+2. La mezcla por concepto podría ganar con mucho más entrenamiento (más ejemplos por vector); volver a medirla a 50–100 MB.
+3. Probar `BRIDGE_CONTEXT_BYTES` (2–4) midiendo con datos reservados.
+4. **Capacidad de las tablas (resuelto en V6, vigilar):** con 20 MB, la tabla de 48 B está al 57 % y el puente al 46 %; con 235 MB (1 vuelta), 24 B y 48 B al 100 %, puente al 98 % y 12 B al 79 % (`evaluar` imprime la ocupación y los contextos encontrados). Si a 235 MB o más se llenan y el BPB deja de bajar, subir `SPARSE_BUDGET_MIB` (la máquina tiene 48 GB).
+5. Lo que más pesa ahora (~121 µs/byte con un lector): el enjambre (~67 µs, de ellos ~20 la proyección) y la lectura con los 64 nodos (~42 µs). La plasticidad sube a ~7 µs por los accesos aleatorios a 4 GB.
+6. Entrenamiento con varios lectores (`train_parallel`):
+   - Las tablas de contexto se comparten (`Arc`) en solo lectura durante la ronda. Cada lector escribe sus cambios en un `TableLog`, que `ContextTables::apply_logs` aplica en orden de lector, con un hilo por tabla (determinista).
+   - El resto se junta en `merge_learning`: la proyección y `word_df` suman deltas; la mezcla, los nodos y las medias promedian (sumar la mezcla diverge: 8.65 BPB).
+   - Historia: en V5 cada lector tenía su copia y se sumaban las diferencias. Las filas divididas a la mitad en varios lectores a la vez quedaban en cero; corregirlo bajó el BPB a 20 MB de 2.437 a 2.246.
+   - Con `--bytes`/`--minutos`, cada dataset con `max_vueltas` reparte sus bytes a lo largo de la sesión (`MixCursor::ahead_of_pace`).
+
+**Resultados (semilla 1, 30 muestras; BPB total / respuestas):**
+- V4, 235 MB: 3.523 / 3.775.
+- V5, 235 MB: 2.725 / 3.395, y 2.222 / 2.644 tras corregir la fusión.
+- V5, 20 MB: 2.162 / 2.489 (oasst1 con duplicados).
+- **V6** (sin duplicados): 2 MB 1.906 / 2.159; 20 MB `unica` 1.679 / 1.925; 20 MB `orden` 1.568 / 1.808 (con 2 vueltas; 1.584 / 1.832 con 1); **20 MB `confianza` 1.543 / 1.784**; 235 MB con 2 vueltas 1.550 / 1.896 (chat peor que a 20 MB por la segunda vuelta); **235 MB con 1 vuelta 1.498 / 1.785** (el mejor; rust-explicado 2.612 frente a 2.212 a 20 MB: sus contextos pierden contra TinyStories en tablas llenas).
+- `evaluar` imprime qué porcentaje de contextos encuentra cada tabla por dataset. De 20 a 235 MB subieron (alpaca-es 12 B: 63.7 % → 77.5 %): el empeoramiento del chat no era por falta de capacidad.
+- En V6 a 20 MB el puente aporta +0.09 en respuestas y los horizontes de 12–48 B +0.23.
+- **Generación** (`evaluar` la mide desde el paso 1 del plan de mejora; cerebro `confianza` de 20 MB, voraz): el 40 % de las respuestas termina sola (21 % `0x03`, 19 % al escribir ` R: `/` P: `, que ahora corta la generación), el 80 % en el idioma correcto, F1 de palabras de contenido **0.017**, repetición 0.3 %. El F1 casi nulo es el problema a resolver: frases plausibles de otro tema.
+- **Paso 2, modelo de palabras** (20 MB): 1.546 / 1.780 BPB (neutro), generación voraz: 44 % terminan solas, idioma 76 %, **F1 0.042**, repetición 0.8 %. `--apagar <componentes>` apaga componentes al predecir para medir su aporte en la generación.
+- Probado y descartado: `MixerMode::Tramo` (vectores según el tramo de la respuesta: primer byte, 1–7, 8+): 1.551 / 1.789 e idioma correcto 68 %. Muestreo con la temperatura ajustada (≈1.5): bytes raros y UTF-8 roto, F1 0.007; a la mitad, F1 0.021 e idioma 76 % (sin ventaja clara). Generación voraz por defecto; `--temperatura` queda como opción.
+7. GPU: diseño en otra rama (`docs/gpu-kernels.md`), hecho para las tablas densas V5; habría que adaptarlo a las tablas dispersas. Un solo flujo no rinde en GPU por la dependencia byte a byte.
+
+## 6. Prohibido reintroducir
+
+- Corpus de pares pregunta→respuesta escritos a mano, programas completos embebidos o cualquier tabla indexada por posición absoluta dentro de una respuesta.
+- Listas de stopwords con palabras de contenido elegidas para que ciertas preguntas funcionen.
