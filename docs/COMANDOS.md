@@ -63,14 +63,14 @@ Para seguir entrenando un cerebro que ya existe (más datos, otra sesión):
 | `--guardar-cada <min>` | entrenar | Minutos entre guardados automáticos (por defecto 10). |
 | `--telemetria <bytes>` | entrenar | Bytes entre informes (por defecto 20 000; recomendado 20 000 000). |
 | `--hilos <N>` | entrenar | Lectores en paralelo (por defecto: núcleos físicos, 8 en un 5800X). `1` = entrenamiento secuencial. |
-| `--ronda <KB>` | entrenar | KB que lee cada lector antes de juntar lo aprendido (por defecto 16). |
+| `--ronda <KB>` | entrenar | Modo anterior: cada lector lee muestras enteras hasta unos KB antes de juntar lo aprendido (antes, 16 por defecto). |
 | `--semilla <N>` | entrenar, evaluar | Semilla fija del enjambre caótico: resultados reproducibles. |
 | `--mezcla <modo>` | entrenar (cerebro nuevo) | Cómo se combinan los componentes: `confianza` (por defecto), `orden`, `unica`, `concepto` o `fija`. Un cerebro ya entrenado conserva el modo con que se creó. Ver [EXPLICACION.md](EXPLICACION.md#7-la-mezcla-aprendida). |
 | `--mezcla-lr <x>` | entrenar (cerebro nuevo) | Tasa de aprendizaje de la mezcla (por defecto 0.005). |
 | `--muestras <N>` | evaluar | Muestras reservadas por dataset (por defecto 30). |
 | `--largo <N>` | chat, preguntar, continuar | Bytes máximos de respuesta (chat/preguntar 800, continuar 400). Termina antes si el modelo emite su fin de turno o empieza otro (` R: ` o ` P: `). |
 | `--apagar <a,b>` | evaluar, chat, preguntar, continuar | Apaga componentes al predecir, para medir cuánto aportan (nombres: hdc, 1B, 2B, 4B, 7B, 12B, 24B, 48B, puente, sintaxis, habituacion, pal2, palP). |
-| `--ronda-bytes <N>` | entrenar | Cada lector lee exactamente N bytes por ronda antes de fusionar y continúa su muestra en la ronda siguiente. Con muchos lectores (`--hilos 256 --ronda-bytes 64`) emula el entrenamiento sincronizado de la GPU. |
+| `--ronda-bytes <N>` | entrenar | Bytes que lee cada lector antes de fusionar (**por defecto 2048**); continúa su muestra en la ronda siguiente. Con muchos lectores (`--hilos 256 --ronda-bytes 64`) emula el entrenamiento sincronizado de la GPU. |
 | `--temperatura <x>` | chat, preguntar, continuar | 0 (por defecto) = siempre el byte más probable. Mayor que 0 = elige al azar, de forma determinista, según la probabilidad. Valores útiles: 0.5–0.8; desde ~1.5 sale texto roto. |
 | `--detalles` | chat, preguntar | Muestra qué palabras de la pregunta reconoció y cuánto pesa cada una. |
 | `--cerebro <ruta>` | todos | Archivo del cerebro (por defecto `checkpoints\logos_brain.bin`). Su progreso se guarda al lado como `<nombre>.progreso.json`. |

@@ -55,9 +55,9 @@ OPCIONES
   --semilla <N>             Semilla fija del enjambre caótico (resultados reproducibles)
   --hilos <N>               Lectores en paralelo al entrenar (por defecto: núcleos físicos;
                             1 = entrenamiento secuencial clásico)
-  --ronda <KB>              KB que lee cada lector antes de fusionar lo aprendido (por defecto 16)
-  --ronda-bytes <N>         Rondas de exactamente N bytes por lector (las muestras siguen en la
-                            ronda siguiente); para emular muchos flujos sincronizados
+  --ronda-bytes <N>         Bytes que lee cada lector antes de fusionar lo aprendido (por defecto
+                            2048); las muestras siguen en la ronda siguiente
+  --ronda <KB>              Rondas de muestras enteras de unos KB por lector (modo anterior: 16)
   --mezcla <modo>           Cómo se combinan los componentes en un cerebro nuevo:
                             confianza (por defecto: un vector de pesos según el contexto más
                             largo encontrado, cuántas veces se vio y si es respuesta), orden
@@ -362,8 +362,21 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
             .unwrap_or(1)
     });
     let round = cli.ronda_kb.unwrap_or(16).max(1) * 1024;
-    t.train_parallel(&mut sources, limits, stop, workers, round, seed, cli.ronda_bytes.map(|n| n.max(1)))
+    // Por defecto, rondas exactas de 2 KB por lector (medido a 20 MB con 8 lectores y dos
+    // semillas: idioma correcto 80-81 % frente a 73-77 % con rondas de 16 KB de muestras
+    // enteras, F1 0.041-0.045 frente a 0.036-0.041, ~4 % más lento). `--ronda <KB>` vuelve al
+    // modo de muestras enteras.
+    let exact = match (cli.ronda_bytes, cli.ronda_kb) {
+        (Some(n), _) => Some(n.max(1)),
+        (None, Some(_)) => None,
+        (None, None) => Some(DEFAULT_ROUND_BYTES),
+    };
+    t.train_parallel(&mut sources, limits, stop, workers, round, seed, exact)
 }
+
+/// Bytes per reader and round in parallel training when neither `--ronda` nor `--ronda-bytes`
+/// is given.
+const DEFAULT_ROUND_BYTES: usize = 2048;
 
 /// Physical cores (logical processors / 2), at least 1.
 fn default_workers() -> usize {

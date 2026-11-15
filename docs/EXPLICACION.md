@@ -188,7 +188,7 @@ Aporte medido: quitar `hdc` empeora de +0.02 a +0.06 BPB según el tamaño. Es u
 
 `entrenar` usa por defecto **un lector por núcleo físico**. Cada ronda funciona así:
 
-1. A cada lector le tocan ~16 KB de muestras distintas.
+1. A cada lector le tocan exactamente 2 KB (`--ronda-bytes`, por defecto 2048). Si su muestra no cabe, la sigue en la ronda siguiente.
 2. Todos leen a la vez. Las tablas de contexto (8 GiB) se **comparten en solo lectura**: cada lector apunta sus cambios en una lista (contexto, byte, cantidad).
 3. Al terminar la ronda, las listas se aplican **en orden fijo** (lector 0, 1, 2…), un hilo por tabla. El resultado no depende de qué hilo fue más rápido: con `--semilla` es reproducible.
 4. El resto de lo aprendido se junta así: la proyección y las frecuencias de palabras suman sus cambios; las medias promedian. La mezcla y los nodos suman sus cambios escalados por **1 / mín(N, máx(8, ronda / 16 KB))**: con 8 lectores o menos es la media de siempre. Con más lectores, promediar haría que la mezcla aprendiera N veces más despacio por byte leído, y sumar sin escala la hacía divergir (8.65 BPB).
@@ -203,6 +203,8 @@ Aporte medido: quitar `hdc` empeora de +0.02 a +0.06 BPB según el tamaño. Es u
 Promediando, la mezcla casi no aprendía y el modelo dejaba de saber cuándo terminar una respuesta. Con 256 lectores y rondas de ~1 KB queda una diferencia de +0.014 BPB: las tablas van una ronda (~384 KB) por detrás y la mezcla aprende 3 veces más despacio que con 8.
 
 **Rondas cortas (`--ronda-bytes N`):** cada lector lee exactamente N bytes por ronda y sigue su muestra en la ronda siguiente. Es lo más parecido a cómo trabajaría la GPU, con todos los flujos sincronizados. Con 256 lectores y rondas de 64 bytes (cada fusión cubre ~16 KB) se iguala a 8 lectores en BPB y se genera mejor: **1.569 / 1.773 BPB, 50 % de respuestas que terminan solas, idioma 83 %, F1 0.058** (8 lectores con rondas de 16 KB: 1.573 / 1.775, 36 %, 73 %, 0.036). En la CPU es más lento (9 200 B/s, la fusión se lleva el 23 % del tiempo), porque cada fusión copia la proyección y los nodos de los 256 lectores; en la GPU ese coste no existe.
+
+**Con 8 lectores** (20 MB, semillas 1 y 2): rondas de 2 KB dan 1.570 / 1.772–1.773 BPB, cierre 36–37 %, idioma 80–81 %, F1 0.041–0.045 y ~41 000 B/s; rondas de 1 KB, 1.569–1.570 / 1.773, cierre 41 %, idioma 81–82 %, F1 0.031–0.034; las rondas antiguas de 16 KB de muestras enteras, 1.571–1.573 / 1.774–1.775, cierre 36–44 %, idioma 73–77 %, F1 0.036–0.041 y ~43 000 B/s. **Rondas de 2 KB son el valor por defecto:** mejoran el idioma y algo el F1 casi sin coste. El salto de cierre y F1 de 256 lectores no se reproduce con 8: viene sobre todo de mezclar muchas muestras distintas a la vez.
 
 Historia: antes cada lector tenía su propia copia del cerebro y se sumaban las diferencias. Cuando una fila se dividía a la mitad en varios lectores a la vez, la suma la dejaba en cero y se borraban justo los contextos más frecuentes. Corregirlo bajó el BPB a 20 MB de 2.437 a 2.246. Con 4 GB, nueve copias habrían sido 36 GB de RAM; con listas de cambios basta con ~4.5 GB.
 
