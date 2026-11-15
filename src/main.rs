@@ -102,6 +102,8 @@ struct Cli {
     temperatura: Option<f32>,
     apagar: Vec<String>,
     plan_oraculo: bool,
+    decodificar_plan: Option<f32>,
+    plan_hueco: usize,
     largo: Option<usize>,
     detalles: bool,
     cerebro: Option<PathBuf>,
@@ -150,6 +152,8 @@ fn parse_cli() -> Result<Cli> {
                 );
             }
             "--plan-oraculo" => cli.plan_oraculo = true,
+            "--plan-hueco" => cli.plan_hueco = value(&mut i, a)?.parse().context("--plan-hueco")?,
+            "--decodificar-plan" => cli.decodificar_plan = Some(value(&mut i, a)?.parse().context("--decodificar-plan")?),
             "--apagar" => cli.apagar = value(&mut i, a)?.split(',').map(|x| x.trim().to_string()).collect(),
             "--temperatura" => cli.temperatura = Some(value(&mut i, a)?.parse().context("--temperatura")?),
             "--mezcla-lr" => cli.mezcla_lr = Some(value(&mut i, a)?.parse().context("--mezcla-lr")?),
@@ -276,6 +280,8 @@ fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
     };
     let mut trainer = LogosTrainer::new(trainer_config(cli), memory, chaos);
     trainer.sample_temperature = cli.temperatura.unwrap_or(0.0);
+    trainer.plan_margin = cli.decodificar_plan;
+    trainer.plan_gap = cli.plan_hueco;
     for name in &cli.apagar {
         let i = hdc_memory::COMPONENT_NAMES
             .iter()

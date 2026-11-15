@@ -106,6 +106,12 @@ pub struct LogosTrainer {
     pub timing: Option<StepTiming>,
     /// Generation temperature over the potentials: 0 = greedy (always the strongest byte).
     pub sample_temperature: f32,
+    /// Plan-aware decoding (`--decodificar-plan λ`): at the start of a word, the next unwritten
+    /// plan word is written whole if its first letter is within λ x (max - mean potential) of
+    /// the best byte. `None` = plain decoding.
+    pub plan_margin: Option<f32>,
+    /// Words the model writes on its own between two plan words (`--plan-hueco`).
+    pub plan_gap: usize,
 }
 
 /// Small piece of `HdcMemory` state that generation temporarily modifies.
@@ -140,6 +146,8 @@ impl LogosTrainer {
             ema_accuracy: 0.10,
             timing: None,
             sample_temperature: 0.0,
+            plan_margin: None,
+            plan_gap: 0,
         }
     }
 
@@ -894,7 +902,9 @@ impl LogosTrainer {
         let mut plan_line = String::new();
         for &factor in GEN_EVAL_FACTORS.iter() {
             self.sample_temperature = factor * fitted_temp;
-            let label = if factor == 0.0 {
+            let label = if factor == 0.0 && self.plan_margin.is_some() {
+                format!("voraz + plan λ={} h={}", self.plan_margin.unwrap_or(0.0), self.plan_gap)
+            } else if factor == 0.0 {
                 "voraz".to_string()
             } else {
                 format!("muestreo T={:.2} (×{:.1})", factor * fitted_temp, factor)
@@ -1125,6 +1135,10 @@ impl LogosTrainer {
         let temperature = self.sample_temperature;
         let mut stream_hash = 0xCBF2_9CE4_8422_2325u64;
         let mut waves = [f32::NEG_INFINITY; BYTE_VOCAB];
+        // Plan word being written (spelling, next position), with plan-aware decoding.
+        let mut committed: Option<(Vec<u8>, usize)> = None;
+        // Words written since the last plan word (starts high: the first one can be a plan word).
+        let mut free_words = usize::MAX / 2;
 
         for step in 0..max_len {
             let potentials =
@@ -1172,12 +1186,50 @@ impl LogosTrainer {
                 }
             }
 
-            let chosen = if temperature > 0.0 {
+            let mut chosen = if temperature > 0.0 {
                 let u = self.chaos_uniform(step as u64, stream_hash);
                 sample_from_waves(&waves, best_score, temperature, u)
             } else {
                 best_b
             };
+            if let Some(lambda) = self.plan_margin {
+                if let Some((sp, pos)) = committed.as_mut() {
+                    chosen = sp[*pos];
+                    *pos += 1;
+                    if *pos >= sp.len() {
+                        committed = None;
+                    }
+                } else if self.memory.in_response_segment
+                    && self.memory.answer_tok.partial().is_empty()
+                    && !crate::plan::AnswerTokenizer::is_letter(prev_b)
+                    && free_words >= self.plan_gap
+                {
+                    let margin = lambda * (max_p - mean_p).max(1e-3);
+                    let m = &self.memory;
+                    let targets: Vec<Vec<u8>> = (0..m.plan.len())
+                        .filter(|&i| m.plan_consumed & (1 << i) == 0)
+                        .take(2)
+                        .map(|i| m.plan[i].word.bytes[..m.plan[i].word.len as usize].to_vec())
+                        .collect();
+                    for sp in targets {
+                        let first = sp[0];
+                        let upper = first.to_ascii_uppercase();
+                        let (b, w) = if waves[upper as usize] > waves[first as usize] {
+                            (upper, waves[upper as usize])
+                        } else {
+                            (first, waves[first as usize])
+                        };
+                        if w >= best_score - margin {
+                            chosen = b;
+                            free_words = 0;
+                            if sp.len() > 1 {
+                                committed = Some((sp, 1));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
 
             // NO-DROP LAW: the strongest candidate that was not emitted is absorbed.
             let mut runner_up_b = b' ';
@@ -1195,6 +1247,9 @@ impl LogosTrainer {
                 break;
             }
             let best_b = chosen;
+            if crate::plan::AnswerTokenizer::is_letter(prev_b) && !crate::plan::AnswerTokenizer::is_letter(best_b) && committed.is_none() {
+                free_words = free_words.saturating_add(1);
+            }
             self.memory.update_delimiter_depth(best_b);
             self.memory.advance_generation_cursor(best_b);
             out_bytes.push(best_b);
