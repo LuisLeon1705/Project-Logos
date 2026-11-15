@@ -85,13 +85,14 @@ extern "C" __global__ void k_prep(Streams st, int B) {
 }
 
 // 1. Parte escalar de cada cadena (f64) y sub-mapa logístico de 256 pasos: un hilo por cadena.
-extern "C" __global__ void k_submap(Streams st, int B, const double* c_base_lambda) {
+extern "C" __global__ void k_submap(Streams st, int B, const double* c_base_lambda, const double* c_turb_sin) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= B * K) return;
     int s = c / K, k = c % K;
     float turb = st.sc[s * 16 + SC_TURB];
     double coupling = st.coupling[s];
-    double turb_shift = ((double)turb * 0.18) * fabs(sin(((double)k + 1.0) * 0.73));
+    // |sin((k+1)*0.73)| viene precalculado de la CPU: el seno de CUDA puede diferir en el ultimo bit.
+    double turb_shift = ((double)turb * 0.18) * c_turb_sin[k];
     double lambda = fmin(fmax(c_base_lambda[k] + turb_shift, 3.571), 3.9995);
     st.lambda[c] = lambda;
     double be = ((double)st.prev[s] + 0.5) / 256.0;

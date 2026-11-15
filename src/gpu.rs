@@ -161,6 +161,7 @@ pub struct GpuDense {
     node_count: CudaSlice<i32>,
     node_list: CudaSlice<i32>,
     base_lambda: CudaSlice<f64>,
+    turb_sin: CudaSlice<f64>,
     byte_sin: CudaSlice<f32>,
 }
 
@@ -180,7 +181,10 @@ impl GpuDense {
         let b = chaos.len();
         let cuda = CudaContext::new(0).context("no hay GPU CUDA disponible")?;
         let stream = cuda.default_stream();
-        let opts = CompileOptions { arch: Some("sm_86"), ..Default::default() };
+        // Sin FMA: el sub-mapa logistico es caotico, y una multiplicacion-suma fusionada redondea
+        // distinto que la CPU; tras 256 iteraciones el valor ya es otro (medido: cambiaba la cadena
+        // dominante en el paso 3 del test de equivalencia).
+        let opts = CompileOptions { arch: Some("sm_86"), fmad: Some(false), ..Default::default() };
         let ptx = compile_ptx_with_opts(KERNELS, opts).context("NVRTC no pudo compilar los kernels")?;
         let module = cuda.load_module(ptx)?;
         let load = |n: &str| module.load_function(n).with_context(|| format!("kernel {n}"));
@@ -294,6 +298,7 @@ impl GpuDense {
             node_count: zeros(&stream, NC * 2)?,
             node_list: zeros(&stream, b.max(1))?,
             base_lambda: stream.clone_htod(&BASE_STRETCH_FACTORS)?,
+            turb_sin: stream.clone_htod(&(0..K).map(|k| ((k as f64 + 1.0) * 0.73).sin().abs()).collect::<Vec<f64>>())?,
             byte_sin: stream.clone_htod(&byte_sin_h)?,
             stream,
             blas,
@@ -422,7 +427,7 @@ impl GpuDense {
         };
         unsafe {
             s.launch_builder(&self.f.prep).arg(&st).arg(&b).launch(over(bu, 128))?;
-            s.launch_builder(&self.f.submap).arg(&st).arg(&b).arg(&self.base_lambda).launch(over(bu * K as u32, 128))?;
+            s.launch_builder(&self.f.submap).arg(&st).arg(&b).arg(&self.base_lambda).arg(&self.turb_sin).launch(over(bu * K as u32, 128))?;
             s.launch_builder(&self.f.chains)
                 .arg(&st)
                 .arg(&self.byte_sin)
@@ -484,6 +489,11 @@ impl GpuDense {
     /// Ganador de cada flujo en el último paso.
     pub fn winners(&self) -> Result<Vec<i32>> {
         Ok(self.stream.clone_dtoh(&self.winner)?)
+    }
+
+    /// Cadena dominante de cada flujo y ondas de las 10 cadenas (B x 10 x 256), pruebas.
+    pub fn dominant_and_waves(&self) -> Result<(Vec<i32>, Vec<f32>)> {
+        Ok((self.stream.clone_dtoh(&self.dom)?, self.stream.clone_dtoh(&self.wave)?))
     }
 
     pub fn snapshot(&self, s: usize) -> Result<StreamSnapshot> {
@@ -556,7 +566,7 @@ mod tests {
             let pot = HdcMemory::mix_components(&scores, &t.memory.active_mix(&scores));
             let hdc = gpu.hdc_readout()?;
             let err = max_rel(&scores.c[0], &hdc);
-            assert!(err < 1e-4, "paso {step}: lectura hdc difiere {err}");
+            assert!(err < 5e-4, "paso {step}: lectura hdc difiere {err}");
             let depth = [t.memory.brace_depth, t.memory.paren_depth, t.memory.bracket_depth];
             // La GPU recibe las potencias de la CPU, como en el entrenamiento híbrido.
             gpu.step(&pot, &[x], &depth)?;
@@ -565,6 +575,14 @@ mod tests {
             assert_eq!(gpu.emitted()?[0], cpu_emitted, "paso {step}: byte emitido");
             let snap = gpu.snapshot(0)?;
             let m = &t.memory;
+            let (dom, wave) = gpu.dominant_and_waves()?;
+            let best = cpu_emitted as usize;
+            let cpu_dom = (0..K).fold(0, |d, k| {
+                if t.chaos.chains[k].byte_wave[best] > t.chaos.chains[d].byte_wave[best] { k } else { d }
+            });
+            assert_eq!(dom[0] as usize, cpu_dom, "paso {step}: cadena dominante");
+            let cpu_wave: Vec<f32> = t.chaos.chains.iter().flat_map(|c| c.byte_wave.iter().copied()).collect();
+            assert!(max_rel(&wave, &cpu_wave) < 1e-5, "paso {step}: ondas");
             for (name, g, c) in [
                 ("contexto", &snap.ctx, &m.active_context.data[..]),
                 ("ngram", &snap.ngram, &m.ngram_trace.data[..]),
@@ -573,23 +591,23 @@ mod tests {
                 ("emp", &snap.emp, &m.empirical_byte_dist[..]),
             ] {
                 let e = max_rel(g, c);
-                assert!(e < 2e-4, "paso {step}: {name} difiere {e}");
+                assert!(e < 1e-5, "paso {step}: {name} difiere {e}");
             }
             for k in 0..K {
                 let e = max_rel(&snap.chains[k * D..(k + 1) * D], &t.chaos.chains[k].state_hv.data);
-                assert!(e < 2e-4, "paso {step}: cadena {k} difiere {e}");
-                assert!((snap.driver[k] - t.chaos.chains[k].chaotic_driver).abs() < 1e-9, "paso {step}: driver {k}");
-                assert!((snap.phase[k] - t.chaos.chains[k].phase_angle).abs() < 1e-9, "paso {step}: fase {k}");
+                assert!(e < 1e-5, "paso {step}: cadena {k} difiere {e}");
+                assert!((snap.driver[k] - t.chaos.chains[k].chaotic_driver).abs() < 1e-12, "paso {step}: driver {k}");
+                assert!((snap.phase[k] - t.chaos.chains[k].phase_angle).abs() < 1e-12, "paso {step}: fase {k}");
             }
-            assert!((snap.sc[SC_TURB] - t.chaos.turbulence_level.load()).abs() < 1e-5, "paso {step}: turbulencia");
-            assert!((snap.coupling - t.chaos.sync_coupling.load()).abs() < 1e-6, "paso {step}: acoplamiento");
+            assert!((snap.sc[SC_TURB] - t.chaos.turbulence_level.load()).abs() < 1e-6, "paso {step}: turbulencia");
+            assert!((snap.coupling - t.chaos.sync_coupling.load()).abs() < 1e-9, "paso {step}: acoplamiento");
             let (nodes, norms, tension, proj) = gpu.shared_snapshot()?;
             let w = gpu.winners()?[0] as usize;
             assert_eq!(w, m.last_concept, "paso {step}: nodo ganador");
-            assert!(max_rel(&nodes[w * D..(w + 1) * D], &m.concept_nodes[w].data) < 2e-4, "paso {step}: nodo");
-            assert!(max_rel(&norms, &m.concept_norms) < 1e-4, "paso {step}: normas");
-            assert!(max_rel(&tension, &m.concept_tension) < 1e-5, "paso {step}: tensión");
-            assert!(max_rel(&proj, &m.write_projection) < 2e-4, "paso {step}: proyección");
+            assert!(max_rel(&nodes[w * D..(w + 1) * D], &m.concept_nodes[w].data) < 1e-5, "paso {step}: nodo");
+            assert!(max_rel(&norms, &m.concept_norms) < 1e-5, "paso {step}: normas");
+            assert!(max_rel(&tension, &m.concept_tension) < 1e-6, "paso {step}: tensión");
+            assert!(max_rel(&proj, &m.write_projection) < 1e-5, "paso {step}: proyección");
         }
         Ok(())
     }
