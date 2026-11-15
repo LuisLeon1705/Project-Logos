@@ -77,6 +77,12 @@ pub const DEFAULT_MIX: [f32; NUM_COMPONENTS] =
 /// Decay of the running context mean used to center concept competition (~500 bytes).
 const CONTEXT_MEAN_DECAY: f32 = 0.998;
 
+/// Readers whose per-byte learning rate the merged mixer and concept nodes keep when training
+/// with more readers (see `merge_learning`).
+pub const MERGE_REFERENCE_READERS: usize = 8;
+/// Bytes per reference reader and merge (8 readers x 16 KB rounds).
+pub const MERGE_REFERENCE_BYTES: usize = 16 * 1024;
+
 /// Strength of the frequency penalty in concept competition. Measured on 400 KB: 0 -> 6 nodes
 /// in use, 1 -> 18, 3 -> 33 (out of 64), with no BPB cost.
 pub const CONCEPT_CONSCIENCE: f32 = 3.0;
@@ -1362,7 +1368,7 @@ impl HdcMemory {
     /// - Counters: the sum of the increments.
     ///
     /// Only learned parts are touched; per-stream state (histories, segment flags) is not.
-    pub fn merge_learning(&mut self, workers: &[&HdcMemory]) {
+    pub fn merge_learning(&mut self, workers: &[&HdcMemory], round_bytes: u64) {
         if workers.is_empty() {
             return;
         }
@@ -1380,16 +1386,26 @@ impl HdcMemory {
         let mean = 1.0 / n;
         // The mixer is learned by gradient: every worker pushes from the same starting point in
         // roughly the same direction, so summing would take an N-times larger step (measured:
-        // it diverged, 8.65 BPB). Its changes are averaged instead (model averaging).
+        // it diverged, 8.65 BPB with 8 readers). Averaging, on the other hand, makes it learn
+        // N times slower per byte read: with many readers it hardly moves (measured at 20 MB:
+        // 256 readers 1.674 BPB and 10 % of answers ending, against 1.573 and 36 % with 8).
+        // So the changes are summed and scaled by 1 / min(N, max(8, round / 16 KB)): the same as
+        // averaging up to 8 readers; beyond that, the per-byte rate of 8 readers, but never more
+        // than the learning of 8 readers x 16 KB per merge, because all of it is computed from
+        // the same (stale) start. Measured at 20 MB with 1 KB rounds: 64 readers with 1/8
+        // matched 8 readers (1.575 / 1.776, 33 % ending); 256 readers with 1/8 overshot
+        // (1.812 / 2.162).
+        let per_merge = (round_bytes as f32 / MERGE_REFERENCE_BYTES as f32).max(MERGE_REFERENCE_READERS as f32);
+        let learned = 1.0 / n.min(per_merge);
         for s in 0..self.mix_sets.len() {
             let others: Vec<&[f32]> = workers.iter().map(|w| w.mix_sets[s].as_slice()).collect();
-            merge_slices(&mut self.mix_sets[s], &others, mean, -20.0, 20.0);
+            merge_slices(&mut self.mix_sets[s], &others, learned, -20.0, 20.0);
         }
 
         for c in 0..self.concept_nodes.len() {
             let others: Vec<&[f32]> =
                 workers.iter().map(|w| w.concept_nodes[c].data.as_slice()).collect();
-            merge_slices(&mut self.concept_nodes[c].data, &others, mean, f32::MIN, f32::MAX);
+            merge_slices(&mut self.concept_nodes[c].data, &others, learned, -3.0, 3.0);
         }
         for (n_out, node) in self.concept_norms.iter_mut().zip(self.concept_nodes.iter()) {
             *n_out = node.norm();

@@ -191,7 +191,16 @@ Aporte medido: quitar `hdc` empeora de +0.02 a +0.06 BPB según el tamaño. Es u
 1. A cada lector le tocan ~16 KB de muestras distintas.
 2. Todos leen a la vez. Las tablas de contexto (8 GiB) se **comparten en solo lectura**: cada lector apunta sus cambios en una lista (contexto, byte, cantidad).
 3. Al terminar la ronda, las listas se aplican **en orden fijo** (lector 0, 1, 2…), un hilo por tabla. El resultado no depende de qué hilo fue más rápido: con `--semilla` es reproducible.
-4. El resto de lo aprendido se junta así: la proyección y las frecuencias de palabras suman sus cambios; la mezcla, los nodos y las medias **promedian** sus cambios (sumarlos hacía divergir la mezcla: 8.65 BPB).
+4. El resto de lo aprendido se junta así: la proyección y las frecuencias de palabras suman sus cambios; las medias promedian. La mezcla y los nodos suman sus cambios escalados por **1 / mín(N, máx(8, ronda / 16 KB))**: con 8 lectores o menos es la media de siempre. Con más lectores, promediar haría que la mezcla aprendiera N veces más despacio por byte leído, y sumar sin escala la hacía divergir (8.65 BPB).
+
+**Muchos lectores** (medido a 20 MB con rondas de 1 KB, 300 preguntas; con 8 lectores: 1.573 / 1.775 BPB y 36 % de respuestas que terminan solas):
+
+| Lectores | Promediando | Escala 1/8 | Escala con tope (actual) |
+| --: | :-- | :-- | :-- |
+| 64 | 1.592 / 1.795, cierre 11 % | **1.575 / 1.776, cierre 33 %** | igual (escala 1/8) |
+| 256 | 1.674 / 1.873, cierre 10 % | 1.812 / 2.162, cierre 37 % (se pasa) | **1.587 / 1.791, cierre 27 %** (escala 1/24) |
+
+Promediando, la mezcla casi no aprendía y el modelo dejaba de saber cuándo terminar una respuesta. Con 256 lectores queda una diferencia de +0.014 BPB: las tablas van una ronda (~384 KB) por detrás y la mezcla aprende 3 veces más despacio que con 8.
 
 Historia: antes cada lector tenía su propia copia del cerebro y se sumaban las diferencias. Cuando una fila se dividía a la mitad en varios lectores a la vez, la suma la dejaba en cero y se borraban justo los contextos más frecuentes. Corregirlo bajó el BPB a 20 MB de 2.437 a 2.246. Con 4 GB, nueve copias habrían sido 36 GB de RAM; con listas de cambios basta con ~4.5 GB.
 

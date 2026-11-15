@@ -727,7 +727,7 @@ mod tests {
         w2.total_steps_trained += 5;
         let before_df = base.word_df[7];
         let before_mix = base.mix_sets[0][3];
-        base.merge_learning(&[&w1, &w2]);
+        base.merge_learning(&[&w1, &w2], 0);
         assert!((base.word_df[7] - (before_df + 3.0)).abs() < 1e-6);
         assert!((base.mix_sets[0][3] - (before_mix + 0.3)).abs() < 1e-6);
         assert_eq!(base.total_steps_trained, 15);

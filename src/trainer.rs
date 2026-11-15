@@ -524,7 +524,7 @@ impl LogosTrainer {
                     .expect("las tablas siguen compartidas al fusionar")
                     .apply_logs(&log_refs);
                 let refs: Vec<&HdcMemory> = readers.iter().map(|r| &r.memory).collect();
-                self.memory.merge_learning(&refs);
+                self.memory.merge_learning(&refs, processed.iter().sum::<u64>());
                 for (r, mut log) in readers.iter_mut().zip(logs) {
                     log.clear();
                     r.memory.table_log = Some(log);
