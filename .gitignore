@@ -1,6 +1,7 @@
 # --- Rust / Cargo ---
 /target/
 /target-gpu/
+/target-oraculo/
 **/*.rs.bk
 *.pdb
 
