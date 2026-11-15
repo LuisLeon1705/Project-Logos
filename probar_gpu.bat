@@ -6,7 +6,6 @@ rem  2. Test de equivalencia: 12 pasos con 1 flujo en la GPU frente a la CPU.
 rem  3. Velocidad con 1 a 4096 flujos, en FP32 y con tensor cores (TF32).
 rem  4. Efecto de entrenar con 64 y 256 flujos en paralelo en el BPB (CPU, 20 MB).
 rem  Todo dura 1.5-2.5 h. El resumen queda en checkpoints\prueba_gpu.txt
-rem  (los registros largos de entrenamiento, en checkpoints\prueba_gpu_*.log).
 rem  Conviene no usar el ordenador mientras mide: otros procesos falsean los tiempos.
 rem ==========================================================================
 chcp 65001 >nul
@@ -37,7 +36,9 @@ echo [4/4] BPB con 64 y 256 flujos en paralelo (CPU, 20 MB cada uno)...
 for %%B in (64 256) do (
   echo. >> %OUT%
   echo === 4. ENTRENAMIENTO CON %%B FLUJOS, rondas de 1 KB ^(referencia con 8: 1.573 / 1.775, cierre 36 por ciento, F1 0.036^) === >> %OUT%
-  target-gpu\release\logos.exe entrenar --desde-cero --bytes 20000000 --semilla 1 --hilos %%B --ronda 1 --cerebro checkpoints\prueba_lote_%%B.bin > checkpoints\prueba_gpu_entrenar_%%B.log 2>&1
+  echo Entrenando con %%B flujos ^(unos 25-35 min; el progreso sale aqui debajo^)...
+  target-gpu\release\logos.exe entrenar --desde-cero --bytes 20000000 --semilla 1 --hilos %%B --ronda 1 --telemetria 2000000 --cerebro checkpoints\prueba_lote_%%B.bin
+  echo Evaluando ^(unos 8 min^)...
   target-gpu\release\logos.exe evaluar --muestras 60 --semilla 1 --cerebro checkpoints\prueba_lote_%%B.bin >> %OUT% 2>&1
   del checkpoints\prueba_lote_%%B.bin checkpoints\prueba_lote_%%B.progreso.json 2>nul
 )

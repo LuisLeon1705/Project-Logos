@@ -35,7 +35,7 @@ Comparado con un LLM pequeño entrenado con los mismos datos, Logos predice peor
 3. **Aprender durante el chat.** Activar el aprendizaje mientras conversa: el modelo se adaptaría al vocabulario y estilo de cada usuario sin reentrenar.
 4. **Más etapas de mezcla.** Lo estándar en PAQ: un segundo mezclador o una corrección final de probabilidades (SSE/APM). Normalmente vale 3–8 % más.
 5. **Más y mejores datos en español.** Ahora la mayoría es inglés (oasst1, TinyStories) y hay muy poco código Rust (0.6 MB).
-6. **GPU** para entrenar con miles de flujos a la vez (hay un diseño en otra rama, hecho para las tablas V5; habría que adaptarlo).
+6. **GPU.** Hay un prototipo verificado (`logos medir-gpu`, feature `gpu`): calcula lo mismo que la CPU y, con 256–4 096 flujos a la vez, entrenaría unas 3 veces más rápido (~105 000–125 000 B/s). Pero entrenar con tantos flujos empeora el modelo: con 256, +0.10 BPB y solo el 10 % de las respuestas terminan solas. Antes de usarla hay que conseguir que entrenar con muchos flujos no pierda calidad. Los tensor cores apenas ayudan (1–5 %): el cuello de botella es el ancho de banda de memoria, no las multiplicaciones de matrices.
 
 ---
 
