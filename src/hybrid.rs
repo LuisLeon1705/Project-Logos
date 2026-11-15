@@ -27,6 +27,33 @@ use crate::trainer::{LogosTrainer, MixCursor, TrainLimits, WeightedSource, next_
 
 const V: usize = BYTE_VOCAB;
 
+/// Antes del paso de la GPU: componentes de la CPU con la lectura HDC de la GPU, mezcla,
+/// actualización de la mezcla con el byte real, y profundidad de `{` `(` `[` de cada flujo.
+fn pre_half(ms: &mut [HdcMemory], hdc: &[f32], targets: &[u8], pot: &mut [f32], depth: &mut [i32]) {
+    ms.par_iter_mut()
+        .zip(pot.par_chunks_mut(V))
+        .zip(depth.par_chunks_mut(3))
+        .enumerate()
+        .for_each(|(k, ((m, p), d))| {
+            let h: &[f32; V] = hdc[k * V..(k + 1) * V].try_into().expect("256 valores");
+            let scores = m.component_scores_with_hdc(h);
+            let pots = HdcMemory::mix_components(&scores, &m.active_mix(&scores));
+            m.update_mixer(&scores, &pots, targets[k]);
+            p.copy_from_slice(&pots);
+            d.copy_from_slice(&[m.brace_depth, m.paren_depth, m.bracket_depth]);
+        });
+}
+
+/// Después del paso de la GPU: estado de texto y plasticidad de las tablas de cada flujo.
+fn post_half(ms: &mut [HdcMemory], targets: &[u8], emitted: &[u8], sc: &[f32]) {
+    ms.par_iter_mut().enumerate().for_each(|(k, m)| {
+        let pre = m.history;
+        let x = targets[k];
+        m.read_byte_text(x);
+        m.apply_table_plasticity(&pre, x, emitted[k], sc[k * 16 + SC_GAIN], sc[k * 16 + SC_FRICTION]);
+    });
+}
+
 impl LogosTrainer {
     /// Entrenamiento híbrido con `streams` flujos sincronizados en la GPU.
     #[allow(clippy::too_many_arguments)]
@@ -39,8 +66,10 @@ impl LogosTrainer {
         merge_every: usize,
         seed: u64,
         tf32: bool,
+        overlap: bool,
     ) -> Result<()> {
         let b = streams.max(1);
+        let overlap = overlap && b >= 2;
         let merge_every = merge_every.max(1);
         self.memory.learning_enabled = true;
 
@@ -60,10 +89,11 @@ impl LogosTrainer {
 
         println!("==========================================================================================");
         println!(
-            "  PROJECT-LOGOS :: ENTRENAMIENTO HÍBRIDO CPU + GPU ({} flujos sincronizados, fusión cada {} pasos{})",
+            "  PROJECT-LOGOS :: ENTRENAMIENTO HÍBRIDO CPU + GPU ({} flujos sincronizados, fusión cada {} pasos{}{})",
             b,
             merge_every,
-            if tf32 { ", GEMM en TF32" } else { "" }
+            if tf32 { ", GEMM en TF32" } else { "" },
+            if overlap { ", CPU y GPU solapadas en dos mitades" } else { "" }
         );
         println!("  Cerebro: '{}' | Ctrl+C guarda y sale", self.config.checkpoint_path.display());
         for ws in sources.iter() {
@@ -82,6 +112,8 @@ impl LogosTrainer {
         let mut targets = vec![0u8; b];
         let mut absorbed: u64 = 0;
         let (mut t_gpu, mut t_cpu, mut t_merge) = (0.0f64, 0.0f64, 0.0f64);
+        // Con solapamiento: lectura HDC de cada mitad para su próximo paso.
+        let (mut hdc_a, mut hdc_b): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
 
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -113,6 +145,81 @@ impl LogosTrainer {
                 break;
             }
 
+            if overlap {
+                // Dos mitades A y B: mientras la GPU calcula el paso de una, la CPU termina el
+                // paso anterior de la otra y prepara el siguiente. Lo compartido de la GPU
+                // (proyección, nodos, tensión) se actualiza mitad tras mitad, en orden de flujo.
+                let h = b / 2;
+                let tg = |t: usize, lo: usize, hi: usize| -> Vec<u8> { carry[lo..hi].iter().map(|c| c[t]).collect() };
+                if hdc_a.is_empty() {
+                    hdc_a = gpu.readout_range(0, h)?;
+                    hdc_b = gpu.readout_range(h, b - h)?;
+                }
+                let (pot_a, pot_b) = pot.split_at_mut(h * V);
+                let (dep_a, dep_b) = depth.split_at_mut(h * 3);
+                let (ma, mb) = mems.split_at_mut(h);
+                let c0 = Instant::now();
+                pre_half(ma, &hdc_a, &tg(0, 0, h), pot_a, dep_a);
+                pre_half(mb, &hdc_b, &tg(0, h, b), pot_b, dep_b);
+                t_cpu += c0.elapsed().as_secs_f64();
+                let mut prev_b: Option<(Vec<u8>, Vec<f32>, Vec<u8>)> = None;
+                for t in 0..steps {
+                    let tg_a = tg(t, 0, h);
+                    let tg_b = tg(t, h, b);
+                    let p0 = Instant::now();
+                    // Fase 1: GPU con A; CPU termina B(t-1) y prepara B(t).
+                    let (res_a, cpu1) = std::thread::scope(|s| {
+                        let g = &mut gpu;
+                        let (pa, da, ta) = (&*pot_a, &*dep_a, &tg_a);
+                        let job = s.spawn(move || -> Result<(Vec<u8>, Vec<f32>, Vec<f32>)> {
+                            let (e, sc) = g.step_range(0, 0, h, pa, ta, da)?;
+                            Ok((e, sc, g.readout_range(0, h)?))
+                        });
+                        let c = Instant::now();
+                        if let Some((e, sc, tgp)) = prev_b.take() {
+                            post_half(mb, &tgp, &e, &sc);
+                            pre_half(mb, &hdc_b, &tg_b, pot_b, dep_b);
+                        }
+                        let cpu = c.elapsed().as_secs_f64();
+                        (job.join().expect("el hilo de la GPU falló"), cpu)
+                    });
+                    let (em_a, sc_a, hd_a) = res_a?;
+                    hdc_a = hd_a;
+                    // Fase 2: GPU con B; CPU termina A(t) y prepara A(t+1).
+                    let (res_b, cpu2) = std::thread::scope(|s| {
+                        let g = &mut gpu;
+                        let (pb, db, tb) = (&*pot_b, &*dep_b, &tg_b);
+                        let job = s.spawn(move || -> Result<(Vec<u8>, Vec<f32>, Vec<f32>)> {
+                            let (e, sc) = g.step_range(1, h, b - h, pb, tb, db)?;
+                            Ok((e, sc, g.readout_range(h, b - h)?))
+                        });
+                        let c = Instant::now();
+                        post_half(ma, &tg_a, &em_a, &sc_a);
+                        if t + 1 < steps {
+                            pre_half(ma, &hdc_a, &tg(t + 1, 0, h), pot_a, dep_a);
+                        }
+                        let cpu = c.elapsed().as_secs_f64();
+                        (job.join().expect("el hilo de la GPU falló"), cpu)
+                    });
+                    let (em_b, sc_b, hd_b) = res_b?;
+                    hdc_b = hd_b;
+                    t_gpu += p0.elapsed().as_secs_f64();
+                    t_cpu += cpu1 + cpu2;
+                    let hits = em_a.iter().zip(&tg_a).filter(|(e, x)| e == x).count()
+                        + em_b.iter().zip(&tg_b).filter(|(e, x)| e == x).count();
+                    absorbed += (10 * b + (b - hits)) as u64;
+                    self.ema_accuracy = 0.99 * self.ema_accuracy + 0.01 * hits as f32 / b as f32;
+                    let fr: f32 = (0..h).map(|k| sc_a[k * 16 + SC_FRICTION]).sum::<f32>()
+                        + (0..b - h).map(|k| sc_b[k * 16 + SC_FRICTION]).sum::<f32>();
+                    self.ema_friction = 0.98 * self.ema_friction + 0.02 * fr / b as f32;
+                    prev_b = Some((em_b, sc_b, tg_b));
+                }
+                if let Some((e, sc, tgp)) = prev_b.take() {
+                    let c = Instant::now();
+                    post_half(mb, &tgp, &e, &sc);
+                    t_cpu += c.elapsed().as_secs_f64();
+                }
+            } else {
             for step in 0..steps {
                 for (t, c) in targets.iter_mut().zip(carry.iter()) {
                     *t = c[step];
@@ -153,6 +260,7 @@ impl LogosTrainer {
                 self.ema_accuracy = 0.99 * self.ema_accuracy + 0.01 * acc;
                 let n = b as f32;
                 self.ema_friction = 0.98 * self.ema_friction + 0.02 * (0..b).map(|k| sc[k * 16 + SC_FRICTION]).sum::<f32>() / n;
+            }
             }
             for c in carry.iter_mut() {
                 c.drain(..steps);

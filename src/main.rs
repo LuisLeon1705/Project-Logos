@@ -71,8 +71,9 @@ OPCIONES
   --temperatura <x>         Al generar: 0 = siempre el byte más probable (por defecto); mayor
                             que 0 = elige al azar (determinista) según la probabilidad
   --gpu                     Entrena en la GPU con muchos flujos sincronizados (binario con la
-                            feature gpu); --flujos N (por defecto 256), --ronda-bytes = pasos
-                            entre fusiones (por defecto 64), --tf32 usa los tensor cores
+                            feature gpu); --flujos N (por defecto 512), --ronda-bytes = pasos
+                            entre fusiones (por defecto 64), --tf32 usa los tensor cores,
+                            --solapar solapa CPU y GPU en dos mitades (más lento)
   --apagar <a,b>            Apaga componentes al predecir (experimentos), p. ej. pal2,palP
   --detalles                En chat/preguntar muestra qué palabras reconoció
   --cerebro <ruta>          Archivo del cerebro (por defecto checkpoints/logos_brain.bin)
@@ -111,6 +112,7 @@ struct Cli {
     flujos: Vec<usize>,
     tf32: bool,
     gpu: bool,
+    solapar: bool,
     largo: Option<usize>,
     detalles: bool,
     cerebro: Option<PathBuf>,
@@ -168,6 +170,7 @@ fn parse_cli() -> Result<Cli> {
             }
             "--tf32" => cli.tf32 = true,
             "--gpu" => cli.gpu = true,
+            "--solapar" => cli.solapar = true,
             "--apagar" => cli.apagar = value(&mut i, a)?.split(',').map(|x| x.trim().to_string()).collect(),
             "--temperatura" => cli.temperatura = Some(value(&mut i, a)?.parse().context("--temperatura")?),
             "--mezcla-lr" => cli.mezcla_lr = Some(value(&mut i, a)?.parse().context("--mezcla-lr")?),
@@ -386,10 +389,15 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
 
 #[cfg(feature = "gpu")]
 fn train_on_gpu(t: &mut LogosTrainer, sources: &mut [WeightedSource], limits: TrainLimits, stop: Arc<AtomicBool>, cli: &Cli) -> Result<()> {
-    let streams = cli.flujos.first().copied().unwrap_or(256);
+    // 512 flujos: misma calidad que 256 a 20 MB (1.569 / 1.772, cierre 56 %) y 123 000 B/s
+    // frente a ~102 000.
+    let streams = cli.flujos.first().copied().unwrap_or(512);
     let merge_every = cli.ronda_bytes.unwrap_or(64);
     let seed = cli.semilla.unwrap_or(1);
-    t.train_hybrid(sources, limits, stop, streams, merge_every, seed, cli.tf32)
+    // Solapar CPU y GPU en dos mitades salió más lento (256 flujos: 80 000 frente a 106 000 B/s;
+    // 512: 106 000 frente a 123 000): la CPU solo es ~13 % del paso y partirlo duplica el trabajo
+    // fijo de cada llamada a la GPU (nodos, proyección). Queda como opción.
+    t.train_hybrid(sources, limits, stop, streams, merge_every, seed, cli.tf32, cli.solapar)
 }
 
 #[cfg(not(feature = "gpu"))]

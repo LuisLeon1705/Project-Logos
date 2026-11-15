@@ -1,7 +1,7 @@
 @echo off
 rem ==========================================================================
 rem  Project-Logos: entrena el cerebro completo (235 MB, semilla 1) EN LA GPU y lo evalua.
-rem  Requiere GPU NVIDIA (CUDA 12-13). Dura unos 45 min (la primera vez, +20-30 min
+rem  Requiere GPU NVIDIA (CUDA 12-13). Dura unos 35 min (la primera vez, +20-30 min
 rem  de compilacion). ~12 GB de RAM, ~18 GB libres en disco.
 rem  - Guarda checkpoints\logos_brain.bin cada 10 minutos.
 rem  - Ctrl+C guarda lo aprendido. Para seguir despues: .\logos entrenar --bytes N
@@ -22,7 +22,7 @@ echo Inicio del entrenamiento: %date% %time%
 set CARGO_TARGET_DIR=target-gpu
 cargo build --release --features gpu
 if errorlevel 1 goto error
-target-gpu\release\logos.exe entrenar --gpu --flujos 256 --desde-cero --bytes 235000000 --semilla 1 --telemetria 20000000
+target-gpu\release\logos.exe entrenar --gpu --flujos 512 --desde-cero --bytes 235000000 --semilla 1 --telemetria 20000000
 if errorlevel 1 goto error
 echo Fin del entrenamiento: %date% %time%
 

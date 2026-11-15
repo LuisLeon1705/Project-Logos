@@ -128,7 +128,9 @@ pub struct GpuDense {
     stream: Arc<CudaStream>,
     blas: CudaBlas,
     f: Funcs,
-    parity: i32,
+    /// Paridad del doble búfer del n-grama de cada rango de flujos (0: todos o la primera
+    /// mitad, 1: la segunda mitad cuando se solapa CPU y GPU).
+    parity: [i32; 2],
     st: StreamsPtrs,
     sh: SharedPtrs,
     // Estado por flujo.
@@ -267,7 +269,7 @@ impl GpuDense {
 
         let mut g = GpuDense {
             b,
-            parity: 0,
+            parity: [0, 0],
             st: StreamsPtrs::default(),
             sh: SharedPtrs::default(),
             ctx,
@@ -365,10 +367,15 @@ impl GpuDense {
     /// Lectura de la proyección (componente `hdc`) de cada flujo para el paso que empieza:
     /// `out[s * 256 + b]`, igual que `component_scores().c[0]`.
     pub fn hdc_readout(&mut self) -> Result<Vec<f32>> {
-        self.launch_projection()?;
-        let raw = self.stream.clone_dtoh(&self.hdc)?;
-        let mut out = vec![0.0f32; self.b * V];
-        for s in 0..self.b {
+        self.readout_range(0, self.b)
+    }
+
+    /// Como [`Self::hdc_readout`], solo para los flujos `lo..lo + n`.
+    pub fn readout_range(&mut self, lo: usize, n: usize) -> Result<Vec<f32>> {
+        self.launch_projection_range(lo, n)?;
+        let raw = self.stream.clone_dtoh(&self.hdc.slice(lo * V..(lo + n) * V))?;
+        let mut out = vec![0.0f32; n * V];
+        for s in 0..n {
             for byte in 0..V {
                 out[s * V + byte] = raw[s * V + (byte & 7) * 32 + (byte >> 3)] / 32.0;
             }
@@ -378,11 +385,15 @@ impl GpuDense {
 
     /// Solo lanza la GEMM de la lectura (sin descargar), para medir.
     pub fn launch_projection(&mut self) -> Result<()> {
+        self.launch_projection_range(0, self.b)
+    }
+
+    fn launch_projection_range(&mut self, lo: usize, n: usize) -> Result<()> {
         let cfg = GemmConfig {
             transa: cublasOperation_t::CUBLAS_OP_N,
             transb: cublasOperation_t::CUBLAS_OP_N,
             m: 32,
-            n: self.b as i32,
+            n: n as i32,
             k: PROJ_DIM as i32,
             alpha: 1.0f32,
             lda: 32,
@@ -397,7 +408,9 @@ impl GpuDense {
             stride_b: PROJ_DIM as i64,
             stride_c: 32,
         };
-        unsafe { self.blas.gemm_strided_batched(batched, &self.proj_r, &self.phasebuf, &mut self.hdc)? };
+        let phase = self.phasebuf.slice(lo * D..(lo + n) * D);
+        let mut out = self.hdc.slice_mut(lo * V..(lo + n) * V);
+        unsafe { self.blas.gemm_strided_batched(batched, &self.proj_r, &phase, &mut out)? };
         Ok(())
     }
 
@@ -407,6 +420,63 @@ impl GpuDense {
         self.stream.memcpy_htod(pot, &mut self.pot)?;
         self.upload_step_inputs(target, depth)?;
         self.launch_step()
+    }
+
+    /// Un paso para los flujos `lo..lo + n` (rango `id`: 0 o 1). Devuelve sus bytes emitidos y
+    /// sus escalares (16 por flujo). Bloquea hasta que la GPU termina.
+    pub fn step_range(
+        &mut self,
+        id: usize,
+        lo: usize,
+        n: usize,
+        pot: &[f32],
+        target: &[u8],
+        depth: &[i32],
+    ) -> Result<(Vec<u8>, Vec<f32>)> {
+        self.stream.memcpy_htod(pot, &mut self.pot.slice_mut(lo * V..(lo + n) * V))?;
+        self.stream.memcpy_htod(target, &mut self.target.slice_mut(lo..lo + n))?;
+        self.stream.memcpy_htod(depth, &mut self.depth.slice_mut(lo * 3..(lo + n) * 3))?;
+        self.launch_step_range(id, lo, n)?;
+        let emitted = self.stream.clone_dtoh(&self.emitted.slice(lo..lo + n))?;
+        let sc = self.stream.clone_dtoh(&self.sc.slice(lo * 16..(lo + n) * 16))?;
+        Ok((emitted, sc))
+    }
+
+    /// Punteros de los datos por flujo desplazados al flujo `lo`.
+    fn ptrs_at(&self, lo: usize) -> StreamsPtrs {
+        let f = |p: u64, per_stream_bytes: usize| p + (lo * per_stream_bytes) as u64;
+        let st = self.st;
+        let (f4, f8) = (4usize, 8usize);
+        StreamsPtrs {
+            ctx: f(st.ctx, D * f4),
+            ngram_a: f(st.ngram_a, D * f4),
+            ngram_b: f(st.ngram_b, D * f4),
+            inertial: f(st.inertial, D * f4),
+            cmean: f(st.cmean, D * f4),
+            centered: f(st.centered, D * f4),
+            prestate: f(st.prestate, D * f4),
+            phasebuf: f(st.phasebuf, D * f4),
+            chain: f(st.chain, K * D * f4),
+            driver: f(st.driver, K * f8),
+            phase: f(st.phase, K * f8),
+            lambda: f(st.lambda, K * f8),
+            cpar: f(st.cpar, K * 8 * f4),
+            sub_u: f(st.sub_u, K * V * f4),
+            wave: f(st.wave, K * V * f4),
+            cand: f(st.cand, K * f4),
+            pot: f(st.pot, V * f4),
+            emp: f(st.emp, V * f4),
+            sims: f(st.sims, NC * f4),
+            mean_phase: f(st.mean_phase, f8),
+            coupling: f(st.coupling, f8),
+            sc: f(st.sc, 16 * f4),
+            prev: f(st.prev, 1),
+            target: f(st.target, 1),
+            emitted: f(st.emitted, 1),
+            dom: f(st.dom, f4),
+            winner: f(st.winner, f4),
+            depth: f(st.depth, 3 * f4),
+        }
     }
 
     /// Sube el byte real y las profundidades (separado para medir solo la GPU).
@@ -424,11 +494,16 @@ impl GpuDense {
 
     /// Lanza todos los kernels del paso.
     pub fn launch_step(&mut self) -> Result<()> {
-        let b = self.b as i32;
-        let bu = self.b as u32;
+        self.launch_step_range(0, 0, self.b)
+    }
+
+    fn launch_step_range(&mut self, id: usize, lo: usize, n: usize) -> Result<()> {
+        let b = n as i32;
+        let bu = n as u32;
         let s = self.stream.clone();
-        let st = self.st;
+        let st = self.ptrs_at(lo);
         let sh = self.sh;
+        let parity = self.parity[id];
         let per_stream = |threads: u32| LaunchConfig { grid_dim: (bu, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
         let over = |n: u32, threads: u32| LaunchConfig {
             grid_dim: (n.div_ceil(threads), 1, 1),
@@ -443,7 +518,7 @@ impl GpuDense {
                 .arg(&self.byte_sin)
                 .launch(LaunchConfig { grid_dim: (bu * K as u32, 1, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 })?;
             s.launch_builder(&self.f.collapse).arg(&st).launch(per_stream(256))?;
-            s.launch_builder(&self.f.read).arg(&st).arg(&sh).arg(&self.parity).launch(per_stream(512))?;
+            s.launch_builder(&self.f.read).arg(&st).arg(&sh).arg(&parity).launch(per_stream(512))?;
         }
         // sims^T (64 x B) = nodos (op T) x centrados (D x B)
         let cfg = GemmConfig {
@@ -458,7 +533,9 @@ impl GpuDense {
             beta: 0.0f32,
             ldc: NC as i32,
         };
-        unsafe { self.blas.gemm(cfg, &self.nodes, &self.centered, &mut self.sims)? };
+        let centered = self.centered.slice(lo * D..(lo + n) * D);
+        let mut sims = self.sims.slice_mut(lo * NC..(lo + n) * NC);
+        unsafe { self.blas.gemm(cfg, &self.nodes, &centered, &mut sims)? };
         unsafe {
             s.launch_builder(&self.f.winner).arg(&st).arg(&sh).arg(&b).launch(over(bu, 128))?;
             s.launch_builder(&self.f.group)
@@ -477,7 +554,7 @@ impl GpuDense {
             s.launch_builder(&self.f.post).arg(&st).arg(&sh).launch(per_stream(512))?;
             s.launch_builder(&self.f.plastic).arg(&st).arg(&sh).launch(per_stream(256))?;
         }
-        self.parity ^= 1;
+        self.parity[id] ^= 1;
         Ok(())
     }
 
@@ -508,7 +585,7 @@ impl GpuDense {
 
     /// Estado de todos los flujos (B x 8192 cada vector; cadenas B x 10 x 8192; frecuencias B x 256).
     pub fn download_streams(&self) -> Result<AllStreams> {
-        let ngram = if self.parity == 1 { &self.ngram_b } else { &self.ngram_a };
+        let ngram = if self.parity[0] == 1 { &self.ngram_b } else { &self.ngram_a };
         Ok(AllStreams {
             ctx: self.stream.clone_dtoh(&self.ctx)?,
             ngram: self.stream.clone_dtoh(ngram)?,
@@ -521,7 +598,7 @@ impl GpuDense {
 
     pub fn snapshot(&self, s: usize) -> Result<StreamSnapshot> {
         let cut = |v: Vec<f32>, n: usize| v[s * n..(s + 1) * n].to_vec();
-        let ngram = if self.parity == 1 { &self.ngram_b } else { &self.ngram_a };
+        let ngram = if self.parity[0] == 1 { &self.ngram_b } else { &self.ngram_a };
         Ok(StreamSnapshot {
             ctx: cut(self.stream.clone_dtoh(&self.ctx)?, D),
             ngram: cut(self.stream.clone_dtoh(ngram)?, D),
