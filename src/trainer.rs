@@ -61,7 +61,7 @@ pub struct TrainLimits {
 impl TrainLimits {
     /// Fraction of the session already done (bytes or time, whichever is further along), or 1
     /// when the session has no limit.
-    fn progress(&self, bytes: u64, elapsed: Duration) -> f64 {
+    pub(crate) fn progress(&self, bytes: u64, elapsed: Duration) -> f64 {
         let mut p: Option<f64> = None;
         if let Some(m) = self.max_bytes {
             p = Some(bytes as f64 / m.max(1) as f64);
@@ -619,7 +619,7 @@ impl LogosTrainer {
         Ok(())
     }
 
-    fn save_all(
+    pub(crate) fn save_all(
         &self,
         sources: &[WeightedSource],
         session_bytes: u64,
@@ -1346,14 +1346,14 @@ impl LogosTrainer {
 
 /// Position in the weighted round-robin over the datasets, and how many bytes each dataset
 /// may still give in this session (`None` = no pass limit).
-struct MixCursor {
+pub(crate) struct MixCursor {
     source: usize,
     taken: usize,
     budgets: Vec<Option<u64>>,
 }
 
 impl MixCursor {
-    fn new(sources: &[WeightedSource]) -> Self {
+    pub(crate) fn new(sources: &[WeightedSource]) -> Self {
         Self {
             source: 0,
             taken: 0,
@@ -1388,7 +1388,7 @@ fn pass_budget_note(source: &SampleSource) -> String {
 /// Next training sample of the mix: `weight` samples from each dataset in turn, skipping
 /// datasets that used up their passes or are ahead of their pace. If every dataset is ahead
 /// of its pace, the pace is ignored for this sample. `None` when every dataset is used up.
-fn next_mixed_sample(
+pub(crate) fn next_mixed_sample(
     sources: &mut [WeightedSource],
     cursor: &mut MixCursor,
     progress: f64,

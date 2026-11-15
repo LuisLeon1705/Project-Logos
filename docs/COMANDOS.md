@@ -6,6 +6,8 @@ Todos los comandos se escriben en **PowerShell** dentro de la carpeta del proyec
 
 ## 1. Receta para entrenar el cerebro completo (lo de mañana)
 
+**Con GPU NVIDIA:** doble clic en `entrenar_235mb_gpu.bat`: lo mismo en ~45 min en vez de ~1.5 h, y con mejor generación (ver EXPLICACION.md, sección 9).
+
 **Lo más fácil:** doble clic en `entrenar_235mb.bat` (en la carpeta del proyecto). Entrena desde cero, evalúa y guarda la evaluación en `checkpoints\evaluacion_235mb.txt`. Si ya hay un cerebro, pregunta antes de sustituirlo. Hace exactamente lo mismo que los comandos de abajo.
 
 ```powershell
@@ -70,6 +72,7 @@ Para seguir entrenando un cerebro que ya existe (más datos, otra sesión):
 | `--muestras <N>` | evaluar | Muestras reservadas por dataset (por defecto 30). |
 | `--largo <N>` | chat, preguntar, continuar | Bytes máximos de respuesta (chat/preguntar 800, continuar 400). Termina antes si el modelo emite su fin de turno o empieza otro (` R: ` o ` P: `). |
 | `--apagar <a,b>` | evaluar, chat, preguntar, continuar | Apaga componentes al predecir, para medir cuánto aportan (nombres: hdc, 1B, 2B, 4B, 7B, 12B, 24B, 48B, puente, sintaxis, habituacion, pal2, palP). |
+| `--gpu` | entrenar | Entrenamiento híbrido CPU + GPU (binario compilado con `--features gpu`): `--flujos N` flujos sincronizados (por defecto 256), `--ronda-bytes` = pasos entre fusiones de las tablas (por defecto 64), `--tf32` usa los tensor cores (1–5 % más rápido). ~100 000 B/s con una RTX 3070. |
 | `--ronda-bytes <N>` | entrenar | Bytes que lee cada lector antes de fusionar (**por defecto 2048**); continúa su muestra en la ronda siguiente. Con muchos lectores (`--hilos 256 --ronda-bytes 64`) emula el entrenamiento sincronizado de la GPU. |
 | `--temperatura <x>` | chat, preguntar, continuar | 0 (por defecto) = siempre el byte más probable. Mayor que 0 = elige al azar, de forma determinista, según la probabilidad. Valores útiles: 0.5–0.8; desde ~1.5 sale texto roto. |
 | `--detalles` | chat, preguntar | Muestra qué palabras de la pregunta reconoció y cuánto pesa cada una. |

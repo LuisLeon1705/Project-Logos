@@ -3,6 +3,8 @@ pub mod context_tables;
 pub mod datasets;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "gpu")]
+pub mod hybrid;
 pub mod hdc_memory;
 pub mod trainer;
 
@@ -68,6 +70,9 @@ OPCIONES
                             La respuesta termina antes si el modelo emite su fin de turno.
   --temperatura <x>         Al generar: 0 = siempre el byte más probable (por defecto); mayor
                             que 0 = elige al azar (determinista) según la probabilidad
+  --gpu                     Entrena en la GPU con muchos flujos sincronizados (binario con la
+                            feature gpu); --flujos N (por defecto 256), --ronda-bytes = pasos
+                            entre fusiones (por defecto 64), --tf32 usa los tensor cores
   --apagar <a,b>            Apaga componentes al predecir (experimentos), p. ej. pal2,palP
   --detalles                En chat/preguntar muestra qué palabras reconoció
   --cerebro <ruta>          Archivo del cerebro (por defecto checkpoints/logos_brain.bin)
@@ -105,6 +110,7 @@ struct Cli {
     apagar: Vec<String>,
     flujos: Vec<usize>,
     tf32: bool,
+    gpu: bool,
     largo: Option<usize>,
     detalles: bool,
     cerebro: Option<PathBuf>,
@@ -161,6 +167,7 @@ fn parse_cli() -> Result<Cli> {
                     .context("--flujos")?
             }
             "--tf32" => cli.tf32 = true,
+            "--gpu" => cli.gpu = true,
             "--apagar" => cli.apagar = value(&mut i, a)?.split(',').map(|x| x.trim().to_string()).collect(),
             "--temperatura" => cli.temperatura = Some(value(&mut i, a)?.parse().context("--temperatura")?),
             "--mezcla-lr" => cli.mezcla_lr = Some(value(&mut i, a)?.parse().context("--mezcla-lr")?),
@@ -351,6 +358,9 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
         max_bytes: cli.bytes,
         max_duration: cli.minutos.map(|m| Duration::from_secs_f64(m * 60.0)),
     };
+    if cli.gpu {
+        return train_on_gpu(&mut t, &mut sources, limits, stop, cli);
+    }
     let workers = cli.hilos.unwrap_or_else(default_workers).max(1);
     if workers == 1 {
         return t.train(&mut sources, limits, stop);
@@ -372,6 +382,19 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
         (None, None) => Some(DEFAULT_ROUND_BYTES),
     };
     t.train_parallel(&mut sources, limits, stop, workers, round, seed, exact)
+}
+
+#[cfg(feature = "gpu")]
+fn train_on_gpu(t: &mut LogosTrainer, sources: &mut [WeightedSource], limits: TrainLimits, stop: Arc<AtomicBool>, cli: &Cli) -> Result<()> {
+    let streams = cli.flujos.first().copied().unwrap_or(256);
+    let merge_every = cli.ronda_bytes.unwrap_or(64);
+    let seed = cli.semilla.unwrap_or(1);
+    t.train_hybrid(sources, limits, stop, streams, merge_every, seed, cli.tf32)
+}
+
+#[cfg(not(feature = "gpu"))]
+fn train_on_gpu(_t: &mut LogosTrainer, _s: &mut [WeightedSource], _l: TrainLimits, _stop: Arc<AtomicBool>, _cli: &Cli) -> Result<()> {
+    bail!("Este binario no tiene GPU. Compila con: cargo build --release --features gpu")
 }
 
 /// Bytes per reader and round in parallel training when neither `--ronda` nor `--ronda-bytes`

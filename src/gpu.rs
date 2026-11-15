@@ -112,6 +112,16 @@ pub struct StreamSnapshot {
     pub coupling: f64,
 }
 
+/// Estado de todos los flujos descargado de una vez (para guardar).
+pub struct AllStreams {
+    pub ctx: Vec<f32>,
+    pub ngram: Vec<f32>,
+    pub inertial: Vec<f32>,
+    pub cmean: Vec<f32>,
+    pub emp: Vec<f32>,
+    pub chains: Vec<f32>,
+}
+
 /// La parte densa de B flujos en la GPU.
 pub struct GpuDense {
     pub b: usize,
@@ -494,6 +504,19 @@ impl GpuDense {
     /// Cadena dominante de cada flujo y ondas de las 10 cadenas (B x 10 x 256), pruebas.
     pub fn dominant_and_waves(&self) -> Result<(Vec<i32>, Vec<f32>)> {
         Ok((self.stream.clone_dtoh(&self.dom)?, self.stream.clone_dtoh(&self.wave)?))
+    }
+
+    /// Estado de todos los flujos (B x 8192 cada vector; cadenas B x 10 x 8192; frecuencias B x 256).
+    pub fn download_streams(&self) -> Result<AllStreams> {
+        let ngram = if self.parity == 1 { &self.ngram_b } else { &self.ngram_a };
+        Ok(AllStreams {
+            ctx: self.stream.clone_dtoh(&self.ctx)?,
+            ngram: self.stream.clone_dtoh(ngram)?,
+            inertial: self.stream.clone_dtoh(&self.inertial)?,
+            cmean: self.stream.clone_dtoh(&self.cmean)?,
+            emp: self.stream.clone_dtoh(&self.emp)?,
+            chains: self.stream.clone_dtoh(&self.chain)?,
+        })
     }
 
     pub fn snapshot(&self, s: usize) -> Result<StreamSnapshot> {

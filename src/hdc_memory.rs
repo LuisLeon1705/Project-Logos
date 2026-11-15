@@ -295,6 +295,8 @@ pub struct HdcMemory {
     pub table_log: Option<TableLog>,
     /// Learned document frequency of each prompt word (Count-Min-like hashed table).
     pub word_df: Vec<f32>,
+    /// Hybrid training: buckets of `word_df` incremented since the last merge (`None` = not logged).
+    pub word_df_log: Option<Vec<u32>>,
     /// Number of conversational samples (`P: ... R:`) whose words were counted in `word_df`.
     pub conversational_samples_seen: f64,
     /// When false (chat / evaluation) reading a prompt does not update `word_df`.
@@ -397,6 +399,7 @@ impl HdcMemory {
             tables: Arc::new(ContextTables::new(divisor)),
             table_log: None,
             word_df: vec![0.0f32; WORD_DF_BUCKETS],
+            word_df_log: None,
             conversational_samples_seen: 0.0,
             learning_enabled: true,
             disabled_components: [false; NUM_COMPONENTS],
@@ -550,6 +553,9 @@ impl HdcMemory {
             for &w in &self.prompt_words {
                 let idx = Self::word_df_bucket(w);
                 self.word_df[idx] += 1.0;
+                if let Some(log) = self.word_df_log.as_mut() {
+                    log.push(idx as u32);
+                }
             }
             self.conversational_samples_seen += 1.0;
         }
@@ -757,6 +763,30 @@ impl HdcMemory {
         self.absorbed_ghost_states = self.absorbed_ghost_states.wrapping_add(1);
     }
 
+    /// The text part of [`Self::read_byte`]: byte frequencies, prompt/answer state, histories and
+    /// code depth, without the hyperdimensional state (which the GPU keeps in hybrid training).
+    pub fn read_byte_text(&mut self, x: u8) {
+        for p in self.empirical_byte_dist.iter_mut() {
+            *p *= 0.9995;
+        }
+        self.empirical_byte_dist[x as usize] += 0.0005;
+        let raw_prev1 = self.prev_byte;
+        self.prev_conv_history = self.conv_history;
+        self.prev_in_response = self.in_response_segment;
+        self.update_conversational_topic_state(raw_prev1, x);
+        self.history.copy_within(1..HISTORY_LEN, 0);
+        self.history[HISTORY_LEN - 1] = x;
+        if x == END_OF_SAMPLE {
+            self.brace_depth = 0;
+            self.paren_depth = 0;
+            self.bracket_depth = 0;
+        }
+        self.prev2_byte = self.history[HISTORY_LEN - 2];
+        self.prev_byte = x;
+        self.update_delimiter_depth(x);
+        self.total_steps_trained = self.total_steps_trained.wrapping_add(1);
+    }
+
     /// **READ PHASE ($X \to G$):**
     /// Perturbs the internal conceptual graph $G$ with an incoming byte `x`.
     pub fn read_byte(&mut self, x: u8) -> (f32, f32, usize) {
@@ -901,6 +931,22 @@ impl HdcMemory {
         prompt_anchor: &HyperVector,
         history: &[u8; HISTORY_LEN],
     ) -> ComponentScores {
+        self.component_scores_inner(state, prompt_anchor, history, None)
+    }
+
+    /// Like [`Self::component_scores`], with the HDC readout (`c[0]`) already computed
+    /// elsewhere (by the GPU in hybrid training): the dense state is not read.
+    pub fn component_scores_with_hdc(&self, hdc: &[f32; BYTE_VOCAB]) -> ComponentScores {
+        self.component_scores_inner(&self.active_context, &self.global_inertial_field, &self.history, Some(hdc))
+    }
+
+    fn component_scores_inner(
+        &self,
+        state: &HyperVector,
+        prompt_anchor: &HyperVector,
+        history: &[u8; HISTORY_LEN],
+        hdc: Option<&[f32; BYTE_VOCAB]>,
+    ) -> ComponentScores {
         let mut c = [[0.0f32; BYTE_VOCAB]; NUM_COMPONENTS];
         let prev1 = history[HISTORY_LEN - 1];
 
@@ -975,14 +1021,21 @@ impl HdcMemory {
 
         // HDC readout input 0.7*state + 0.3*anchor, split by phase (d & 7) so that every
         // byte row is a contiguous dot product: phase[r][k] = input[r + 8k].
-        let mut phase = [[0.0f32; PROJ_DIM]; 8];
-        for (d, (&s, &a)) in state.data.iter().zip(prompt_anchor.data.iter()).enumerate() {
-            phase[d & 7][d >> 3] = 0.70 * s + 0.30 * a;
+        match hdc {
+            Some(h) => c[0] = *h,
+            None => {
+                let mut phase = [[0.0f32; PROJ_DIM]; 8];
+                for (d, (&s, &a)) in state.data.iter().zip(prompt_anchor.data.iter()).enumerate() {
+                    phase[d & 7][d >> 3] = 0.70 * s + 0.30 * a;
+                }
+                for b in 0..BYTE_VOCAB {
+                    let row = &self.write_projection[b * PROJ_DIM..(b + 1) * PROJ_DIM];
+                    c[0][b] = dot_f32(row, &phase[b & 7]) / 32.0;
+                }
+            }
         }
 
         for b in 0..BYTE_VOCAB {
-            let row = &self.write_projection[b * PROJ_DIM..(b + 1) * PROJ_DIM];
-            c[0][b] = dot_f32(row, &phase[b & 7]) / 32.0;
             c[9][b] = match b as u8 {
                 b'}' if brace_d <= 0 => -1.5,
                 b')' if paren_d <= 0 => -1.5,
@@ -1172,6 +1225,19 @@ impl HdcMemory {
             self.absorb_discarded_byte(emitted_byte, 0.002);
         }
 
+        self.apply_table_plasticity(pre_history, target_byte, emitted_byte, plastic_gain, friction_loss);
+    }
+
+    /// The context-table part of [`Self::apply_local_plasticity_full`] (tables, word model and
+    /// bridge), without the projection: in hybrid training the GPU updates the projection.
+    pub fn apply_table_plasticity(
+        &mut self,
+        pre_history: &[u8; HISTORY_LEN],
+        target_byte: u8,
+        emitted_byte: u8,
+        plastic_gain: f32,
+        friction_loss: f32,
+    ) {
         // Context tables are counts: the true byte gains `amount` (scaled by the vital forces
         // through `plastic_gain`); with friction, the wrongly emitted byte loses a share of it.
         let amount = plastic_gain.clamp(0.1, 2.5);
@@ -1436,6 +1502,49 @@ impl HdcMemory {
                 *wins += w.concept_wins[k] - base_wins[k];
             }
         }
+    }
+
+    /// Hybrid training: merges only what the CPU side learns (mixer, word frequencies and
+    /// counters); the dense part is learned on the GPU and the tables through their logs.
+    pub fn merge_cpu_side(&mut self, workers: &[&HdcMemory], round_bytes: u64) {
+        if workers.is_empty() {
+            return;
+        }
+        let n = workers.len() as f32;
+        // Only the buckets each worker incremented (every increment is exactly 1).
+        for w in workers {
+            for &i in w.word_df_log.as_deref().unwrap_or(&[]) {
+                self.word_df[i as usize] += 1.0;
+            }
+        }
+        let per_merge = (round_bytes as f32 / MERGE_REFERENCE_BYTES as f32).max(MERGE_REFERENCE_READERS as f32);
+        let learned = 1.0 / n.min(per_merge);
+        for s in 0..self.mix_sets.len() {
+            let others: Vec<&[f32]> = workers.iter().map(|w| w.mix_sets[s].as_slice()).collect();
+            merge_slices(&mut self.mix_sets[s], &others, learned, -20.0, 20.0);
+        }
+        let base_samples = self.conversational_samples_seen;
+        let base_steps = self.total_steps_trained;
+        for w in workers {
+            self.conversational_samples_seen += w.conversational_samples_seen - base_samples;
+            self.total_steps_trained = self
+                .total_steps_trained
+                .wrapping_add(w.total_steps_trained.wrapping_sub(base_steps));
+        }
+    }
+
+    /// Hybrid training: copies the merged CPU-side learning back into a stream's memory.
+    /// `touched` = every `word_df` bucket any worker incremented in this round.
+    pub fn copy_cpu_side_from(&mut self, src: &HdcMemory, touched: &[u32]) {
+        for &i in touched {
+            self.word_df[i as usize] = src.word_df[i as usize];
+        }
+        if let Some(log) = self.word_df_log.as_mut() {
+            log.clear();
+        }
+        self.mix_sets.clone_from(&src.mix_sets);
+        self.conversational_samples_seen = src.conversational_samples_seen;
+        self.total_steps_trained = src.total_steps_trained;
     }
 
     /// Takes over the stream state of `src` (context, n-gram trace, histories, segment state),

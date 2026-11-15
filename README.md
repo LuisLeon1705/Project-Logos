@@ -67,4 +67,4 @@ Se configuran en [`datasets.json`](datasets.json); para añadir uno basta con co
 - Rust ≥ 1.85 (edición 2024).
 - **~9 GB de RAM** para entrenar o conversar (las tablas ocupan 8.2 GiB).
 - Disco: ~2.4 GB para los datasets, más **~18 GB** para el cerebro (8.7 GB, más otro tanto temporal al guardar).
-- GPU opcional: `cargo build --release --features cuda` (solo se usa para la métrica de resonancia).
+- **GPU opcional (NVIDIA con CUDA 12–13):** `entrenar_235mb_gpu.bat`, o `cargo build --release --features gpu` y `logos entrenar --gpu`. Entrena con 256 flujos sincronizados a ~100 000 B/s (2.5 veces la CPU) y genera mejor: a 20 MB, 50 % de respuestas que terminan solas frente a 36 %. El chat y `evaluar` siguen en la CPU.
