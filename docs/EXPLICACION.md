@@ -260,7 +260,8 @@ Coste: un lector no ve sus propios cambios de tablas hasta el final de su ronda 
 | **V6, 20 MB** | **1.568** | **1.808** | sin duplicados |
 | V6, 235 MB, 2 vueltas | 1.550 | 1.896 | cuentos 1.19, pero chat peor que a 20 MB por la segunda vuelta |
 | V6, 235 MB, 1 vuelta, `orden`, 4 GiB | 1.498 | 1.785 | código Rust peor que a 20 MB (ver abajo) |
-| **V6, 235 MB, `confianza` + palabras + 8.2 GiB** | **1.432** | **1.697** | el mejor; mejora en los 7 datasets |
+| **V6, 235 MB, `confianza` + palabras + 8.2 GiB** | **1.432** | **1.697** | mejora en los 7 datasets; 91 min en la CPU |
+| **V6, 235 MB, lo mismo entrenado en la GPU (512 flujos)** | **1.430** | **1.698** | igual calidad en 33.8 min (116 000 B/s) |
 
 Detalle de V6 a 20 MB por dataset: alpaca-es 1.415 · alpaca-gpt4-es 1.517 · oasst1 1.661 · rust-explicado 2.212 · humaneval-rust 2.206 · tinystories-valid 1.375 · tinystories-train 1.302 (deflate: 3.8–4.8).
 

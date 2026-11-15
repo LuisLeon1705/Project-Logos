@@ -33,7 +33,7 @@ O, con doble clic, **`entrenar_235mb.bat`**: entrena los 235 MB desde cero (unas
 ## Estado actual (noviembre de 2026)
 
 - **Formato `LOGOS_V6`:** tablas de contexto dispersas de 8.2 GiB con huella y admisión TinyLFU, puente exacto por palabra y mezcla aprendida según el orden y la confianza del contexto más largo encontrado.
-- **Medido** (semilla 1, 30 muestras reservadas por dataset, sin duplicados): **1.906 bits/byte con 2 MB**, **1.568 con 20 MB** y **1.432 con 235 MB** (1.697 en las respuestas de chat), frente a 4.18 de deflate -9.
+- **Medido** (semilla 1, 30 muestras reservadas por dataset, sin duplicados): **1.906 bits/byte con 2 MB**, **1.568 con 20 MB** y **1.430–1.432 con 235 MB** (1.697 en las respuestas de chat), frente a 4.18 de deflate -9. Los 235 MB se entrenan en ~34 min con GPU (512 flujos) o ~1.5 h en la CPU, con la misma calidad.
 - **Modelo de palabras** (dos tablas de 1 GiB): casi no cambia el BPB, pero las respuestas comparten el doble de palabras con la respuesta real (F1 0.018 → 0.038 a 235 MB) y salen en el idioma correcto el 85 % de las veces (antes 73 %).
 - **Velocidad:** ~121 µs/byte con un lector; 25 000–35 000 B/s con 8 lectores. Usa ~9 GB de RAM al entrenar.
 
