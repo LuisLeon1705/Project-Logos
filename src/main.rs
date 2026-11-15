@@ -101,6 +101,7 @@ struct Cli {
     mezcla_lr: Option<f32>,
     temperatura: Option<f32>,
     apagar: Vec<String>,
+    plan_oraculo: bool,
     largo: Option<usize>,
     detalles: bool,
     cerebro: Option<PathBuf>,
@@ -148,6 +149,7 @@ fn parse_cli() -> Result<Cli> {
                         .with_context(|| format!("Modo de mezcla desconocido: {}", v))?,
                 );
             }
+            "--plan-oraculo" => cli.plan_oraculo = true,
             "--apagar" => cli.apagar = value(&mut i, a)?.split(',').map(|x| x.trim().to_string()).collect(),
             "--temperatura" => cli.temperatura = Some(value(&mut i, a)?.parse().context("--temperatura")?),
             "--mezcla-lr" => cli.mezcla_lr = Some(value(&mut i, a)?.parse().context("--mezcla-lr")?),
@@ -281,6 +283,7 @@ fn new_trainer(cli: &Cli) -> Result<LogosTrainer> {
             .with_context(|| format!("--apagar: componente desconocida '{}' (hay: {})", name, hdc_memory::COMPONENT_NAMES.join(", ")))?;
         trainer.memory.disabled_components[i] = true;
     }
+    trainer.memory.oracle_mode = cli.plan_oraculo;
     Ok(trainer)
 }
 

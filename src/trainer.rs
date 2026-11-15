@@ -496,6 +496,9 @@ impl LogosTrainer {
                                     if stop_ref.load(Ordering::Relaxed) {
                                         break;
                                     }
+                                    if reader.memory.oracle_mode {
+                                        reader.memory.set_oracle_from_sample(sample);
+                                    }
                                     for byte in sample.bytes() {
                                         reader.step_mirror_cycle(byte);
                                         n += 1;
@@ -903,6 +906,9 @@ impl LogosTrainer {
                     let Some(idx) = sample.find(" R: ") else { continue };
                     let question = sample[..idx].trim_start_matches("P: ").to_string();
                     let reference = sample[idx + 4..].trim_end_matches(char::from(END_OF_SAMPLE));
+                    if self.memory.oracle_mode {
+                        self.memory.set_oracle_from_answer(reference);
+                    }
                     self.read_input(&format!("P: {} R: ", question));
                     acc.add_plan(&self.memory, reference);
                     let (bytes, reason) = self.generate_bytes(Some(&question), GEN_EVAL_LEN, true);
@@ -968,6 +974,9 @@ impl LogosTrainer {
         F: FnMut(u8, &[[f32; BYTE_VOCAB]], u8, bool, [bool; 9]),
     {
         self.memory.reset_stream_state();
+        if self.memory.oracle_mode {
+            self.memory.set_oracle_from_sample(sample);
+        }
         self.memory.read_byte(END_OF_SAMPLE);
         let mut pots = vec![[0.0f32; BYTE_VOCAB]; ABLATIONS.len()];
         for target in sample.bytes() {

@@ -315,6 +315,10 @@ pub struct HdcMemory {
     pub conversational_samples_seen: f64,
     /// When false (chat / evaluation) reading a prompt does not update `word_df`.
     pub learning_enabled: bool,
+    /// Experiment (`--plan-oraculo`): the plan of each answer is the real answer's keywords.
+    pub oracle_mode: bool,
+    /// Keywords of the real answer for the next plan (oracle experiment).
+    pub oracle_plan: Option<Vec<AnswerWord>>,
     /// Components switched off when predicting (`--apagar`, for experiments; not saved).
     pub disabled_components: [bool; NUM_COMPONENTS],
     /// Mixing weights: one vector per conceptual node (only vector 0 is used in `Unica` mode).
@@ -430,6 +434,8 @@ impl HdcMemory {
             answer_df: vec![0.0f32; WORD_DF_BUCKETS],
             conversational_samples_seen: 0.0,
             learning_enabled: true,
+            oracle_mode: false,
+            oracle_plan: None,
             disabled_components: [false; NUM_COMPONENTS],
             mix_sets: vec![DEFAULT_MIX; NUM_MIX_SETS],
             mixer_mode: MixerMode::Fija,
@@ -856,6 +862,34 @@ impl HdcMemory {
         self.plan_last = -1;
         self.answer_tok.reset();
         self.answer_words.clear();
+        // Oracle experiment: replace the learned plan by the real answer's keywords.
+        if let Some(o) = self.oracle_plan.take() {
+            let last = o.len().saturating_sub(1);
+            self.plan = o
+                .into_iter()
+                .enumerate()
+                .map(|(i, w)| PlanStep { word: w, end_after: if i == last { 0.5 } else { 0.0 } })
+                .collect();
+            self.plan_end_first = if self.plan.is_empty() { 0.5 } else { 0.0 };
+        }
+    }
+
+    /// Oracle experiment: the keywords of `answer`, chosen as in training (the rarest content
+    /// words by learned answer frequency, in order), become the next plan.
+    pub fn set_oracle_from_answer(&mut self, answer: &str) {
+        let words = AnswerTokenizer::words_of(answer.as_bytes());
+        let n = self.conversational_samples_seen;
+        let df = &self.answer_df;
+        let keys = crate::plan::keywords(&words, |id| crate::plan::answer_idf(df[Self::word_df_bucket(id as u64)], n));
+        self.oracle_plan = Some(keys);
+    }
+
+    /// Oracle experiment: sets the plan from the answer of a `P: ... R: ...` sample.
+    pub fn set_oracle_from_sample(&mut self, sample: &str) {
+        match sample.find(" R: ") {
+            Some(i) => self.set_oracle_from_answer(sample[i + 4..].trim_end_matches(char::from(END_OF_SAMPLE))),
+            None => self.oracle_plan = None,
+        }
     }
 
     /// True when every step of a non-empty plan has been written.
