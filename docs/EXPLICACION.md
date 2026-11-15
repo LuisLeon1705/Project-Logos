@@ -200,7 +200,9 @@ Aporte medido: quitar `hdc` empeora de +0.02 a +0.06 BPB según el tamaño. Es u
 | 64 | 1.592 / 1.795, cierre 11 % | **1.575 / 1.776, cierre 33 %** | igual (escala 1/8) |
 | 256 | 1.674 / 1.873, cierre 10 % | 1.812 / 2.162, cierre 37 % (se pasa) | **1.587 / 1.791, cierre 27 %** (escala 1/24) |
 
-Promediando, la mezcla casi no aprendía y el modelo dejaba de saber cuándo terminar una respuesta. Con 256 lectores queda una diferencia de +0.014 BPB: las tablas van una ronda (~384 KB) por detrás y la mezcla aprende 3 veces más despacio que con 8.
+Promediando, la mezcla casi no aprendía y el modelo dejaba de saber cuándo terminar una respuesta. Con 256 lectores y rondas de ~1 KB queda una diferencia de +0.014 BPB: las tablas van una ronda (~384 KB) por detrás y la mezcla aprende 3 veces más despacio que con 8.
+
+**Rondas cortas (`--ronda-bytes N`):** cada lector lee exactamente N bytes por ronda y sigue su muestra en la ronda siguiente. Es lo más parecido a cómo trabajaría la GPU, con todos los flujos sincronizados. Con 256 lectores y rondas de 64 bytes (cada fusión cubre ~16 KB) se iguala a 8 lectores en BPB y se genera mejor: **1.569 / 1.773 BPB, 50 % de respuestas que terminan solas, idioma 83 %, F1 0.058** (8 lectores con rondas de 16 KB: 1.573 / 1.775, 36 %, 73 %, 0.036). En la CPU es más lento (9 200 B/s, la fusión se lleva el 23 % del tiempo), porque cada fusión copia la proyección y los nodos de los 256 lectores; en la GPU ese coste no existe.
 
 Historia: antes cada lector tenía su propia copia del cerebro y se sumaban las diferencias. Cuando una fila se dividía a la mitad en varios lectores a la vez, la suma la dejaba en cero y se borraban justo los contextos más frecuentes. Corregirlo bajó el BPB a 20 MB de 2.437 a 2.246. Con 4 GB, nueve copias habrían sido 36 GB de RAM; con listas de cambios basta con ~4.5 GB.
 

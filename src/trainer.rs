@@ -402,6 +402,7 @@ impl LogosTrainer {
         workers: usize,
         round_bytes: usize,
         seed: u64,
+        exact_round: Option<usize>,
     ) -> Result<()> {
         let workers = workers.max(1);
         self.memory.learning_enabled = true;
@@ -419,11 +420,17 @@ impl LogosTrainer {
         let placeholder = Arc::new(ContextTables::new(1 << 16));
 
         println!("==========================================================================================");
-        println!(
-            "  PROJECT-LOGOS :: ENTRENAMIENTO EN PARALELO ({} lectores, rondas de {} KB por lector)",
-            workers,
-            round_bytes / 1024
-        );
+        match exact_round {
+            Some(n) => println!(
+                "  PROJECT-LOGOS :: ENTRENAMIENTO EN PARALELO ({} lectores, rondas de {} bytes por lector; las muestras continúan entre rondas)",
+                workers, n
+            ),
+            None => println!(
+                "  PROJECT-LOGOS :: ENTRENAMIENTO EN PARALELO ({} lectores, rondas de {} KB por lector)",
+                workers,
+                round_bytes / 1024
+            ),
+        }
         println!(
             "  Cerebro: '{}' | Ctrl+C guarda y sale",
             self.config.checkpoint_path.display()
@@ -445,6 +452,8 @@ impl LogosTrainer {
         let mut next_telemetry = self.config.telemetry_interval as u64;
         let mut cursor = MixCursor::new(sources);
         let mut merge_time = 0.0f64;
+        // With exact rounds, the bytes of each reader's current sample that it has not read yet.
+        let mut carry: Vec<Vec<u8>> = vec![Vec::new(); workers];
 
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -454,25 +463,42 @@ impl LogosTrainer {
             if limits.max_duration.is_some_and(|d| start.elapsed() >= d) {
                 break;
             }
+            let per_round = exact_round.unwrap_or(round_bytes);
             let budget = match limits.max_bytes {
                 Some(m) if session_bytes >= m => break,
-                Some(m) => (((m - session_bytes) as usize).div_ceil(workers)).min(round_bytes),
-                None => round_bytes,
+                Some(m) => (((m - session_bytes) as usize).div_ceil(workers)).min(per_round),
+                None => per_round,
             };
 
-            // 1. Hand out this round's samples, following the dataset weights.
-            let mut batches: Vec<Vec<String>> = vec![Vec::new(); workers];
+            // 1. Hand out this round's bytes, following the dataset weights: whole samples
+            //    (about `round_bytes` per reader), or exactly `exact_round` bytes per reader,
+            //    each reader continuing its sample in the next round.
+            let mut batches: Vec<Vec<u8>> = vec![Vec::new(); workers];
             let mut handed_out = session_bytes;
-            for batch in batches.iter_mut() {
-                let mut bytes = 0usize;
-                while bytes < budget {
-                    let progress = limits.progress(handed_out, start.elapsed());
-                    let Some(sample) = next_mixed_sample(sources, &mut cursor, progress)? else {
-                        break;
-                    };
-                    bytes += sample.len();
-                    handed_out += sample.len() as u64;
-                    batch.push(sample);
+            for (k, batch) in batches.iter_mut().enumerate() {
+                match exact_round {
+                    Some(_) => {
+                        while carry[k].len() < budget {
+                            let progress = limits.progress(handed_out, start.elapsed());
+                            let Some(sample) = next_mixed_sample(sources, &mut cursor, progress)? else {
+                                break;
+                            };
+                            handed_out += sample.len() as u64;
+                            carry[k].extend_from_slice(sample.as_bytes());
+                        }
+                        let take = budget.min(carry[k].len());
+                        batch.extend(carry[k].drain(..take));
+                    }
+                    None => {
+                        while batch.len() < budget {
+                            let progress = limits.progress(handed_out, start.elapsed());
+                            let Some(sample) = next_mixed_sample(sources, &mut cursor, progress)? else {
+                                break;
+                            };
+                            handed_out += sample.len() as u64;
+                            batch.extend_from_slice(sample.as_bytes());
+                        }
+                    }
                 }
             }
 
@@ -492,14 +518,12 @@ impl LogosTrainer {
                             .stack_size(64 * 1024 * 1024)
                             .spawn_scoped(scope, move || {
                                 let mut n = 0u64;
-                                for sample in batch {
-                                    if stop_ref.load(Ordering::Relaxed) {
+                                for &byte in batch {
+                                    if n % 4096 == 0 && stop_ref.load(Ordering::Relaxed) {
                                         break;
                                     }
-                                    for byte in sample.bytes() {
-                                        reader.step_mirror_cycle(byte);
-                                        n += 1;
-                                    }
+                                    reader.step_mirror_cycle(byte);
+                                    n += 1;
                                 }
                                 n
                             })

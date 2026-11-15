@@ -56,6 +56,8 @@ OPCIONES
   --hilos <N>               Lectores en paralelo al entrenar (por defecto: núcleos físicos;
                             1 = entrenamiento secuencial clásico)
   --ronda <KB>              KB que lee cada lector antes de fusionar lo aprendido (por defecto 16)
+  --ronda-bytes <N>         Rondas de exactamente N bytes por lector (las muestras siguen en la
+                            ronda siguiente); para emular muchos flujos sincronizados
   --mezcla <modo>           Cómo se combinan los componentes en un cerebro nuevo:
                             confianza (por defecto: un vector de pesos según el contexto más
                             largo encontrado, cuántas veces se vio y si es respuesta), orden
@@ -96,6 +98,7 @@ struct Cli {
     semilla: Option<u64>,
     hilos: Option<usize>,
     ronda_kb: Option<usize>,
+    ronda_bytes: Option<usize>,
     mezcla: Option<hdc_memory::MixerMode>,
     mezcla_lr: Option<f32>,
     temperatura: Option<f32>,
@@ -142,6 +145,7 @@ fn parse_cli() -> Result<Cli> {
             "--semilla" => cli.semilla = Some(value(&mut i, a)?.parse().context("--semilla")?),
             "--hilos" => cli.hilos = Some(value(&mut i, a)?.parse().context("--hilos")?),
             "--ronda" => cli.ronda_kb = Some(value(&mut i, a)?.parse().context("--ronda")?),
+            "--ronda-bytes" => cli.ronda_bytes = Some(value(&mut i, a)?.parse().context("--ronda-bytes")?),
             "--mezcla" => {
                 let v = value(&mut i, a)?;
                 cli.mezcla = Some(
@@ -358,7 +362,7 @@ fn cmd_entrenar(cli: &Cli) -> Result<()> {
             .unwrap_or(1)
     });
     let round = cli.ronda_kb.unwrap_or(16).max(1) * 1024;
-    t.train_parallel(&mut sources, limits, stop, workers, round, seed)
+    t.train_parallel(&mut sources, limits, stop, workers, round, seed, cli.ronda_bytes.map(|n| n.max(1)))
 }
 
 /// Physical cores (logical processors / 2), at least 1.
