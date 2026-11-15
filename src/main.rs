@@ -7,7 +7,6 @@ pub mod gpu;
 pub mod hybrid;
 pub mod hdc_memory;
 pub mod trainer;
-pub mod word_space;
 
 use anyhow::{Context, Result, bail};
 use candle_core::Device;
@@ -682,9 +681,6 @@ mod tests {
         assert!(lp[b'x' as usize] > lp[b'y' as usize]);
         assert!(mem2.tables.w2.log_probs(777, &mut lp) > 0);
         assert_eq!(mem2.mix_sets[5][12], 0.625);
-        let gato = HdcMemory::word_hash(b"gato");
-        assert!(mem1.tables.words.centered(gato).is_some(), "gato learned a context vector");
-        assert_eq!(mem1.tables.words.centered(gato), mem2.tables.words.centered(gato));
         Ok(())
     }
 
@@ -698,18 +694,17 @@ mod tests {
             c[hdc_memory::CONV_HISTORY_LEN - n..].copy_from_slice(text);
             c
         }
-        let a = HdcMemory::word_keys(&conv(b"x el gato ne"), 7, 3);
-        let b = HdcMemory::word_keys(&conv(b"x El,  GATO ne"), 7, 3);
+        let a = HdcMemory::word_keys(&conv(b"x el gato ne"), 7);
+        let b = HdcMemory::word_keys(&conv(b"x El,  GATO ne"), 7);
         assert_eq!(a, b);
-        let c = HdcMemory::word_keys(&conv(b"x el gato no"), 7, 3);
+        let c = HdcMemory::word_keys(&conv(b"x el gato no"), 7);
         assert_ne!(a.0, c.0);
-        let d = HdcMemory::word_keys(&conv(b"x el gato ne"), 8, 4);
+        let d = HdcMemory::word_keys(&conv(b"x el gato ne"), 8);
         assert_eq!(a.0, d.0);
         assert_ne!(a.1, d.1);
-        assert_ne!(a.2, d.2);
         // After a separator, the separator is part of the key.
-        let e = HdcMemory::word_keys(&conv(b"x el gato "), 7, 3);
-        let f = HdcMemory::word_keys(&conv(b"x el gato,"), 7, 3);
+        let e = HdcMemory::word_keys(&conv(b"x el gato "), 7);
+        let f = HdcMemory::word_keys(&conv(b"x el gato,"), 7);
         assert_ne!(e.0, f.0);
     }
 

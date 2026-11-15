@@ -12,7 +12,7 @@ use crate::datasets::{SampleSource, is_holdout};
 use crate::hdc_memory::{BYTE_VOCAB, END_OF_SAMPLE, HDC_DIM, HISTORY_LEN, HdcMemory, NUM_CONCEPTS};
 use anyhow::Result;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -771,10 +771,10 @@ impl LogosTrainer {
         let mut grand = EvalAcc::new(n_cfg);
         // Per dataset: bytes where each sparse table had the context (4..48 B over all bytes,
         // bridge over answer bytes).
-        let mut found: Vec<(String, [u64; 10], u64, u64)> = Vec::new();
+        let mut found: Vec<(String, [u64; 8], u64, u64)> = Vec::new();
         for (si, ws) in sources.iter().enumerate() {
             let mut acc = EvalAcc::new(n_cfg);
-            let mut hit_counts = [0u64; 10];
+            let mut hit_counts = [0u64; 8];
             let constant_byte = argmax(&self.memory.empirical_byte_dist);
             for sample in &report[si] {
                 self.walk_sample(sample, |predicted, pots, target, in_answer, hits| {
@@ -826,13 +826,13 @@ impl LogosTrainer {
 
         println!("\n  CONTEXTOS ENCONTRADOS en las tablas (% de bytes; el puente, % de bytes de respuesta)");
         println!(
-            "  {:<18} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>6} {:>7}",
-            "dataset", "4B", "7B", "12B", "24B", "48B", "puente", "pal2", "palP", "tema", "puenteS"
+            "  {:<18} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6}",
+            "dataset", "4B", "7B", "12B", "24B", "48B", "puente", "pal2", "palP"
         );
         for (name, h, bytes, answer) in &found {
             let pct = |x: u64, n: u64| 100.0 * x as f64 / n.max(1) as f64;
             println!(
-                "  {:<18} {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>6.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>6.1}%",
+                "  {:<18} {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>5.1}% {:>6.1}% {:>5.1}% {:>5.1}%",
                 name,
                 pct(h[0], *bytes),
                 pct(h[1], *bytes),
@@ -841,9 +841,7 @@ impl LogosTrainer {
                 pct(h[4], *bytes),
                 pct(h[5], *answer),
                 pct(h[6], *bytes),
-                pct(h[7], *answer),
-                pct(h[8], *answer),
-                pct(h[9], *answer)
+                pct(h[7], *answer)
             );
         }
 
@@ -894,82 +892,9 @@ impl LogosTrainer {
         println!(
             "  Nota: los nodos conceptuales no tienen camino directo a la salida; solo influyen a través\n  del campo inercial que alimenta el estado 'hdc'. 'sin hdc' cubre los dos."
         );
-        self.word_vector_report(&report);
         let names: Vec<String> = sources.iter().map(|ws| ws.source.name.clone()).collect();
         self.generation_report(&names, &report, temps[0] as f32);
         Ok(())
-    }
-
-    /// Shows what the word vectors learned: for the most frequent content words of the
-    /// held-out questions, their nearest words among the held-out texts, and how many distinct
-    /// topics the questions get.
-    fn word_vector_report(&mut self, report: &[Vec<String>]) {
-        let mut freq: HashMap<Vec<u8>, (u64, u64)> = HashMap::new(); // word -> (in questions, total)
-        let mut questions: Vec<String> = Vec::new();
-        for samples in report {
-            for sample in samples {
-                let (q, _) = match sample.find(" R: ") {
-                    Some(i) => (&sample[..i], true),
-                    None => ("", false),
-                };
-                if !q.is_empty() {
-                    questions.push(q.trim_start_matches("P: ").to_string());
-                }
-                for w in normalized_words(sample) {
-                    freq.entry(w).or_default().1 += 1;
-                }
-                for w in normalized_words(q) {
-                    freq.entry(w).or_default().0 += 1;
-                }
-            }
-        }
-        let ws = &self.memory.tables.words;
-        let mut vocab: Vec<(&Vec<u8>, Vec<f32>)> = freq
-            .iter()
-            .filter(|(w, (_, n))| *n >= 2 && w.len() >= 3)
-            .filter_map(|(w, _)| {
-                let v = ws.centered(HdcMemory::word_hash(w))?;
-                let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
-                Some((w, v.into_iter().map(|x| x / norm).collect()))
-            })
-            .collect();
-        vocab.sort_by(|a, b| a.0.cmp(b.0));
-        let mut probes: Vec<(&Vec<u8>, u64)> = freq
-            .iter()
-            .filter(|(w, (q, _))| *q > 0 && w.len() >= 4)
-            .map(|(w, (q, _))| (w, *q))
-            .collect();
-        probes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-        println!("\n  VECTORES DE PALABRA (Random Indexing): vecinos más parecidos entre {} palabras de las muestras reservadas", vocab.len());
-        for (probe, _) in probes.iter().take(6) {
-            let Some(pi) = vocab.iter().position(|(w, _)| w == probe) else { continue };
-            let pv = &vocab[pi].1;
-            let mut sims: Vec<(f32, &Vec<u8>)> = vocab
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != pi)
-                .map(|(_, (w, v))| (v.iter().zip(pv).map(|(a, b)| a * b).sum::<f32>(), *w))
-                .collect();
-            sims.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let near: Vec<String> = sims
-                .iter()
-                .take(6)
-                .map(|(s, w)| format!("{} {:.2}", String::from_utf8_lossy(w), s))
-                .collect();
-            println!("  {:<14} → {}", String::from_utf8_lossy(probe), near.join(", "));
-        }
-        let mut topics: HashMap<u32, u64> = HashMap::new();
-        for q in &questions {
-            self.read_input(&format!("P: {} R: ", q));
-            *topics.entry(self.memory.topic_id).or_default() += 1;
-        }
-        let none = topics.get(&0).copied().unwrap_or(0);
-        println!(
-            "  Temas de las {} preguntas reservadas: {} distintos ({} sin tema: ninguna palabra con vector)",
-            questions.len(),
-            topics.keys().filter(|&&k| k != 0).count(),
-            none
-        );
     }
 
     /// Answers every held-out question with several decodings and measures the answers
@@ -1043,7 +968,7 @@ impl LogosTrainer {
     /// the byte belongs to an answer (`R: ...`).
     fn walk_sample<F>(&mut self, sample: &str, mut f: F)
     where
-        F: FnMut(u8, &[[f32; BYTE_VOCAB]], u8, bool, [bool; 10]),
+        F: FnMut(u8, &[[f32; BYTE_VOCAB]], u8, bool, [bool; 8]),
     {
         self.memory.reset_stream_state();
         self.memory.read_byte(END_OF_SAMPLE);
@@ -1489,7 +1414,7 @@ pub(crate) fn next_mixed_sample(
 }
 
 /// Ablation configurations: name and the components switched off.
-const ABLATIONS: [(&str, &[usize]); 11] = [
+const ABLATIONS: [(&str, &[usize]); 8] = [
     ("completo", &[]),
     ("sin hdc", &[0]),
     ("sin puente", &[8]),
@@ -1497,10 +1422,7 @@ const ABLATIONS: [(&str, &[usize]); 11] = [
     ("sin pal2", &[11]),
     ("sin palP", &[12]),
     ("sin palabras", &[11, 12]),
-    ("sin tema", &[13]),
-    ("sin puenteS", &[14]),
-    ("sin kanerva", &[13, 14]),
-    ("solo 1-4B", &[0, 4, 5, 6, 7, 8, 11, 12, 13, 14]),
+    ("solo 1-4B", &[0, 4, 5, 6, 7, 8, 11, 12]),
 ];
 
 /// Bytes per dataset used to fit the softmax temperature.
@@ -1743,39 +1665,6 @@ const EVAL_EN_WORDS: &[&str] = &[
     "the", "of", "and", "to", "in", "is", "that", "it", "for", "with", "as", "are", "on", "this",
     "be", "you", "was", "by", "or", "not", "can", "your", "have", "from", "an",
 ];
-
-/// Words of `text` normalized as the brain reads them (lowercase, accents folded), only
-/// content words (2+ letters, not a function word). Diagnostics only.
-fn normalized_words(text: &str) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut cur: Vec<u8> = Vec::new();
-    for ch in text.chars().chain(std::iter::once(' ')) {
-        let c = match ch.to_lowercase().next().unwrap_or(ch) {
-            'á' | 'à' => Some(b'a'),
-            'é' | 'è' => Some(b'e'),
-            'í' | 'ì' => Some(b'i'),
-            'ó' | 'ò' => Some(b'o'),
-            'ú' | 'ü' | 'ù' => Some(b'u'),
-            'ñ' => Some(b'n'),
-            c if c.is_ascii_alphanumeric() => Some(c as u8),
-            _ => None,
-        };
-        match c {
-            Some(b) => {
-                if cur.len() < 24 {
-                    cur.push(b)
-                }
-            }
-            None => {
-                if cur.len() >= 2 && !crate::hdc_memory::is_function_word(&cur) {
-                    out.push(std::mem::take(&mut cur));
-                }
-                cur.clear();
-            }
-        }
-    }
-    out
-}
 
 fn eval_words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
