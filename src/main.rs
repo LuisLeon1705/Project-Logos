@@ -1,3 +1,4 @@
+pub mod arco;
 pub mod chaos_engine;
 pub mod context_tables;
 pub mod datasets;
@@ -481,6 +482,11 @@ fn run() -> Result<()> {
         }
         "estado" => cmd_estado(&cli),
         "medir" => cmd_medir(&cli),
+        "medir-arco" => {
+            let mut train = open_sources(&cli)?;
+            let mut held = open_sources(&cli)?;
+            arco::run(&mut train, &mut held, cli.bytes.unwrap_or(20_000_000), cli.muestras.unwrap_or(200))
+        }
         other => bail!("Comando desconocido: '{}'. Usa `logos ayuda`.", other),
     }
 }
