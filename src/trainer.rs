@@ -1063,6 +1063,11 @@ impl LogosTrainer {
 
     /// Reads `input` (prefixed by an end-of-sample byte, exactly as samples look during
     /// training) through the swarm + HDC memory without learning from it.
+    /// Public wrapper of `read_input` (experiments).
+    pub fn read_input_pub(&mut self, input: &str) {
+        self.read_input(input);
+    }
+
     fn read_input(&mut self, input: &str) -> (f32, f32, f32, usize) {
         self.memory.learning_enabled = false;
         self.memory.reset_stream_state();
@@ -1226,6 +1231,189 @@ impl LogosTrainer {
                                 committed = Some((sp, 1));
                             }
                             break;
+                        }
+                    }
+                }
+            }
+
+            // NO-DROP LAW: the strongest candidate that was not emitted is absorbed.
+            let mut runner_up_b = b' ';
+            let mut runner_score = f32::NEG_INFINITY;
+            for (b, &w) in waves.iter().enumerate() {
+                if b as u8 != chosen && w > runner_score {
+                    runner_score = w;
+                    runner_up_b = b as u8;
+                }
+            }
+            self.memory.absorb_discarded_byte(runner_up_b, 0.0015);
+
+            if chosen == END_OF_SAMPLE && stop_at_end {
+                reason = StopReason::EndByte;
+                break;
+            }
+            let best_b = chosen;
+            if crate::plan::AnswerTokenizer::is_letter(prev_b) && !crate::plan::AnswerTokenizer::is_letter(best_b) && committed.is_none() {
+                free_words = free_words.saturating_add(1);
+            }
+            self.memory.update_delimiter_depth(best_b);
+            self.memory.advance_generation_cursor(best_b);
+            out_bytes.push(best_b);
+            stream_hash = (stream_hash ^ best_b as u64).wrapping_mul(0x0000_0100_0000_01B3);
+            recent_dodecagrams.push((dodeca_bucket, best_b));
+
+            if stop_at_end && ends_with_protocol_marker(&out_bytes) {
+                out_bytes.truncate(out_bytes.len() - 4);
+                reason = StopReason::Marker;
+                break;
+            }
+
+            let byte_hv = &self.memory.byte_basis[best_b as usize];
+            let prev_hv = &self.memory.byte_basis[prev_b as usize];
+            let digram_hv = prev_hv.bind_permuted(byte_hv, 1);
+            probe_ngram = probe_ngram.bind_permuted(byte_hv, 3);
+            probe_ngram.bundle_weighted(&digram_hv, 0.72, 0.28);
+
+            let concept_ref = &self.memory.concept_nodes[(concept_seed + step) % NUM_CONCEPTS];
+            for i in 0..HDC_DIM {
+                let v = 0.58 * probe_state.data[i]
+                    + 0.28 * probe_ngram.data[i]
+                    + 0.08 * self.memory.global_inertial_field.data[i]
+                    + 0.06 * concept_ref.data[i];
+                probe_state.data[i] = v / (1.0 + v.abs() * 0.35);
+            }
+            probe_history.copy_within(1..HISTORY_LEN, 0);
+            probe_history[HISTORY_LEN - 1] = best_b;
+        }
+
+        self.memory.conv_history = snapshot.conv_history;
+        self.memory.brace_depth = snapshot.brace_depth;
+        self.memory.paren_depth = snapshot.paren_depth;
+        self.memory.bracket_depth = snapshot.bracket_depth;
+
+        (out_bytes, reason)
+    }
+
+    /// Like [`Self::generate_bytes`], but at the start of each word of the answer `proposer`
+    /// may return a whole word to write (byte by byte); otherwise the bytes are chosen as usual.
+    /// `proposer(out_so_far, waves, best_wave, spread)`. Experiment `experimento-toks-arco`.
+    pub fn generate_steered(
+        &mut self,
+        prompt_text: Option<&str>,
+        max_len: usize,
+        stop_at_end: bool,
+        proposer: &mut dyn FnMut(&[u8], &[f32; BYTE_VOCAB], f32, f32) -> Option<Vec<u8>>,
+    ) -> (Vec<u8>, StopReason) {
+        let snapshot = GenerationSnapshot {
+            conv_history: self.memory.conv_history,
+            brace_depth: self.memory.brace_depth,
+            paren_depth: self.memory.paren_depth,
+            bracket_depth: self.memory.bracket_depth,
+        };
+
+        let mut prompt_anchor = self.memory.active_context.clone();
+        if let Some(text) = prompt_text {
+            let intent_hv = self.memory.encode_intent_hypervector(text);
+            prompt_anchor.bundle_weighted(&intent_hv, 0.65, 0.35);
+        }
+
+        let mut out_bytes: Vec<u8> = Vec::with_capacity(max_len);
+        let mut reason = StopReason::Length;
+        let mut probe_history = self.memory.history;
+        let mut probe_state = self.memory.active_context.clone();
+        let mut probe_ngram = self.memory.ngram_trace.clone();
+        let mut recent_dodecagrams: Vec<(usize, u8)> = Vec::with_capacity(max_len);
+        let concept_seed = self.memory.history.iter().map(|&b| b as usize).sum::<usize>();
+        let temperature = self.sample_temperature;
+        let mut stream_hash = 0xCBF2_9CE4_8422_2325u64;
+        let mut waves = [f32::NEG_INFINITY; BYTE_VOCAB];
+        // Plan word being written (spelling, next position), with plan-aware decoding.
+        let mut committed: Option<(Vec<u8>, usize)> = None;
+        let mut close_word = false;
+        // Words written since the last plan word (starts high: the first one can be a plan word).
+        let mut free_words = usize::MAX / 2;
+
+        for step in 0..max_len {
+            let potentials =
+                self.memory
+                    .project_state_open_ended(&probe_state, &prompt_anchor, &probe_history);
+            let dodeca_bucket =
+                crate::context_tables::context_key(&probe_history, 0x0C00_0000_0000_000C) as usize;
+            let prev_b = probe_history[HISTORY_LEN - 1];
+
+            // Anti-loop penalty, relative to the scale of the potentials so it works whatever
+            // the learned mixing weights are: half the gap between the best and the mean
+            // candidate, once per earlier time this byte followed the same 12-byte context.
+            let max_p = potentials.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+            let mean_p = potentials.iter().sum::<f32>() / BYTE_VOCAB as f32;
+            let repeat_penalty = 0.5 * (max_p - mean_p).max(1e-3);
+
+            let mut best_b = b' ';
+            let mut best_score = f32::NEG_INFINITY;
+            for (b, &base_p) in potentials.iter().enumerate() {
+                let cand = b as u8;
+                waves[b] = f32::NEG_INFINITY;
+                // Printable ASCII, newline, UTF-8 bytes and the end-of-sample byte are allowed
+                if cand < 0x20 && cand != b'\n' && cand != END_OF_SAMPLE {
+                    continue;
+                }
+                let mut wave = base_p;
+                if cand != b' ' && cand != b'\n' {
+                    let repeats = recent_dodecagrams
+                        .iter()
+                        .filter(|&&(past_bucket, past_b)| {
+                            past_bucket == dodeca_bucket && past_b == cand
+                        })
+                        .count();
+                    wave -= repeat_penalty * repeats as f32;
+                }
+                for ch in self.chaos.chains.iter() {
+                    wave += ((ch.phase_angle + (step as f64) * 0.43 + (b as f64) * 0.09).cos()
+                        as f32)
+                        * 0.035;
+                }
+                waves[b] = wave;
+                if wave > best_score {
+                    best_score = wave;
+                    best_b = cand;
+                }
+            }
+
+            let mut chosen = if temperature > 0.0 {
+                let u = self.chaos_uniform(step as u64, stream_hash);
+                sample_from_waves(&waves, best_score, temperature, u)
+            } else {
+                best_b
+            };
+            if let Some((sp, pos)) = committed.as_mut() {
+                chosen = sp[*pos];
+                *pos += 1;
+                if *pos >= sp.len() {
+                    committed = None;
+                    close_word = crate::plan::AnswerTokenizer::is_letter(chosen);
+                }
+            } else if close_word {
+                // Tras una palabra propuesta, la palabra termina aquí: el mejor byte que no sea letra.
+                close_word = false;
+                if crate::plan::AnswerTokenizer::is_letter(chosen) {
+                    let mut bb = (b' ', f32::NEG_INFINITY);
+                    for (k, &w) in waves.iter().enumerate() {
+                        if !crate::plan::AnswerTokenizer::is_letter(k as u8) && w > bb.1 {
+                            bb = (k as u8, w);
+                        }
+                    }
+                    chosen = bb.0;
+                }
+            } else if self.memory.in_response_segment
+                && self.memory.answer_tok.partial().is_empty()
+                && !crate::plan::AnswerTokenizer::is_letter(prev_b)
+            {
+                if let Some(sp) = proposer(&out_bytes, &waves, best_score, (max_p - mean_p).max(1e-3)) {
+                    if !sp.is_empty() {
+                        chosen = sp[0];
+                        if sp.len() > 1 {
+                            committed = Some((sp, 1));
+                        } else {
+                            close_word = crate::plan::AnswerTokenizer::is_letter(chosen);
                         }
                     }
                 }

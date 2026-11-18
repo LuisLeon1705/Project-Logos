@@ -482,6 +482,26 @@ fn run() -> Result<()> {
         }
         "estado" => cmd_estado(&cli),
         "medir" => cmd_medir(&cli),
+        "generar-arco-bytes" => {
+            let mut train = open_sources(&cli)?;
+            let mut held = open_sources(&cli)?;
+            let mut t = new_trainer(&cli)?;
+            t.load_checkpoint_if_present()?;
+            arco::generate_with_bytes(
+                &mut t,
+                &mut train,
+                &mut held,
+                cli.bytes.unwrap_or(20_000_000),
+                cli.muestras.unwrap_or(60),
+                cli.decodificar_plan.map(|x| x as f64).unwrap_or(0.2),
+                cli.plan_hueco as f32 * 0.5 + 1.0,
+            )
+        }
+        "generar-arco" => {
+            let mut train = open_sources(&cli)?;
+            let mut held = open_sources(&cli)?;
+            arco::generate(&mut train, &mut held, cli.bytes.unwrap_or(20_000_000), cli.muestras.unwrap_or(60))
+        }
         "medir-arco" => {
             let mut train = open_sources(&cli)?;
             let mut held = open_sources(&cli)?;
