@@ -405,6 +405,11 @@ struct Models {
     uni_top: Vec<u64>,
     l1: Counts,
     l2: Counts,
+    /// Costuras: tramo de 0-3 palabras (<= 24 bytes) entre dos metas seguidas.
+    /// `s1`: (meta anterior, meta siguiente) -> costura; `s2`: (meta siguiente) -> costura.
+    s1: Counts,
+    s2: Counts,
+    seams: HashMap<u64, Vec<u8>>,
     answers: usize,
     bytes: u64,
 }
@@ -458,6 +463,8 @@ fn build_models(train: &mut [WeightedSource], budget: u64) -> Result<Models> {
     }
     let (mut tri, mut bi, mut uni): (Counts, Counts, HashMap<u64, u32>) = Default::default();
     let (mut l1, mut l2): (Counts, Counts) = Default::default();
+    let (mut s1, mut s2): (Counts, Counts) = Default::default();
+    let mut seams: HashMap<u64, Vec<u8>> = HashMap::new();
     for a in &answers {
         let (mut p2, mut p1) = (BOS, BOS);
         for t in a.iter().map(|t| t.id).chain(std::iter::once(END)) {
@@ -472,12 +479,34 @@ fn build_models(train: &mut [WeightedSource], budget: u64) -> Result<Models> {
             add(&mut l1, mix(&[1, prev, meta, d as u64]), next);
             add(&mut l2, mix(&[2, meta, d as u64]), next);
         }
+        // Costuras entre metas seguidas (y desde el inicio y hasta el final).
+        let mut bounds: Vec<(isize, u64)> = vec![(-1, BOS)];
+        bounds.extend(kw.iter().map(|&p| (p as isize, a[p].id)));
+        bounds.push((a.len() as isize, END));
+        for w in bounds.windows(2) {
+            let ((pa, ia), (pb, ib)) = (w[0], w[1]);
+            let gap = pb - pa - 1;
+            if !(0..=3).contains(&gap) {
+                continue;
+            }
+            let mid = &a[(pa + 1) as usize..pb as usize];
+            let text = render_toks(mid);
+            if text.len() > 24 {
+                continue;
+            }
+            let mut ids = vec![0x5EA_u64];
+            ids.extend(mid.iter().map(|t| t.id));
+            let sid = mix(&ids);
+            seams.entry(sid).or_insert_with(|| text.into_bytes());
+            add(&mut s1, mix(&[10, ia, ib]), sid);
+            add(&mut s2, mix(&[11, ib]), sid);
+        }
     }
     let uni_total = uni.values().sum::<u32>() as f64;
     let mut top: Vec<(u64, u32)> = uni.iter().map(|(&k, &v)| (k, v)).collect();
     top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let uni_top = top.iter().take(50).map(|x| x.0).collect();
-    Ok(Models { df, docs, words, tri, bi, uni, uni_total, uni_top, l1, l2, answers: answers.len(), bytes })
+    Ok(Models { df, docs, words, tri, bi, uni, uni_total, uni_top, l1, l2, s1, s2, seams, answers: answers.len(), bytes })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -581,6 +610,20 @@ fn decode(m: &Models, metas: &[Tok], variant: Variant, max_tokens: usize) -> (Ve
         p1 = w;
     }
     (out, false, written)
+}
+
+/// Texto de unos tokens: espacios entre palabras, sin espacio antes de los signos de cierre.
+fn render_toks(toks: &[Tok]) -> String {
+    let mut s = String::new();
+    for (i, t) in toks.iter().enumerate() {
+        let txt = String::from_utf8_lossy(&t.text).into_owned();
+        let punct = txt.len() == 1 && ",.;:!?)".contains(txt.as_str());
+        if i > 0 && !punct && !s.ends_with('(') && !s.ends_with('¿') && !s.ends_with('¡') {
+            s.push(' ');
+        }
+        s.push_str(&txt);
+    }
+    s
 }
 
 fn render(m: &Models, toks: &[u64]) -> String {
@@ -753,7 +796,9 @@ pub fn generate_with_bytes(
     println!("==========================================================================================");
     println!("  {:<28} {:>6} {:>7} {:>7} {:>9} {:>7}", "variante", "F1", "cierre", "metas", "palabras*", "bytes");
     let mut examples: Vec<String> = Vec::new();
-    for (steer, name) in [(false, "solo bytes"), (true, "bytes + arco")] {
+    for (mode, name) in [(0u8, "solo bytes"), (1, "bytes + arco"), (2, "bytes + costuras + arco")] {
+        let steer = mode > 0;
+        let (mut seams_used, mut seams_tried) = (0u64, 0u64);
         let (mut f1, mut ended, mut mw, mut mn, mut proposals, mut len) = (0.0f64, 0u64, 0u64, 0u64, 0u64, 0u64);
         let mut last_ds = String::new();
         for (ds, q, a) in &items {
@@ -763,6 +808,7 @@ pub fn generate_with_bytes(
             t.memory.plan.clear(); // sin el plan del esqueleto: solo el arco guía
             let mut j = 0usize;
             let mut proposed = 0u64;
+            let mut seam_tried_for: Option<usize> = None;
             let mut prop = |out: &[u8], waves: &[f32; 256], best: f32, spread: f32| -> Option<Vec<u8>> {
                 if !steer {
                     return None;
@@ -770,6 +816,49 @@ pub fn generate_with_bytes(
                 let toks = tokenize(&String::from_utf8_lossy(out));
                 while j < metas.len() && toks.iter().any(|x| x.id == metas[j].id) {
                     j += 1;
+                }
+                // Costura: justo después de la meta anterior (o al empezar), escribir de golpe
+                // el tramo aprendido entre las dos metas y la meta siguiente.
+                if mode == 2 && seam_tried_for != Some(j) {
+                    let prev_meta = if j == 0 { BOS } else { metas[j - 1].id };
+                    let after_meta = if j == 0 { toks.is_empty() } else { toks.last().map(|x| x.id) == Some(prev_meta) };
+                    if after_meta {
+                        seam_tried_for = Some(j);
+                        seams_tried += 1;
+                        let target = metas.get(j).map(|x| x.id).unwrap_or(END);
+                        let d = dist(&m.s1, mix(&[10, prev_meta, target])).or_else(|| dist(&m.s2, mix(&[11, target])));
+                        if let Some((c, _)) = d {
+                            let sid = c.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map(|x| *x.0);
+                            if let Some(sid) = sid {
+                                let mut sp: Vec<u8> = m.seams.get(&sid).cloned().unwrap_or_default();
+                                if target == END {
+                                    sp.push(crate::hdc_memory::END_OF_SAMPLE);
+                                } else {
+                                    let mt = &metas[j].text;
+                                    if !sp.is_empty() {
+                                        sp.push(b' ');
+                                    }
+                                    sp.extend_from_slice(mt);
+                                }
+                                if !sp.is_empty() {
+                                    let b0 = sp[0];
+                                    let up = b0.to_ascii_uppercase();
+                                    let wv = waves[b0 as usize].max(waves[up as usize]);
+                                    if b0 == crate::hdc_memory::END_OF_SAMPLE || wv >= best - margin * spread {
+                                        if waves[up as usize] > waves[b0 as usize] {
+                                            sp[0] = up;
+                                        }
+                                        if crate::plan::AnswerTokenizer::is_letter(sp[0]) && !out.is_empty() && !out.ends_with(b" ") {
+                                            sp.insert(0, b' ');
+                                        }
+                                        seams_used += 1;
+                                        proposed += 1;
+                                        return Some(sp);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 let p1 = toks.last().map(|x| x.id).unwrap_or(BOS);
                 let meta = metas.get(j).map(|x| x.id).unwrap_or(END);
@@ -837,7 +926,7 @@ pub fn generate_with_bytes(
             mn += metas.len() as u64;
             proposals += proposed;
             len += bytes.len() as u64;
-            if *ds != last_ds {
+            if *ds != last_ds || q.contains("minutos") || q.contains("fotos") {
                 last_ds = ds.clone();
                 let qs: String = q.chars().take(60).collect();
                 let ms: Vec<String> = metas.iter().map(|x| String::from_utf8_lossy(&x.text).into_owned()).collect();
@@ -855,8 +944,11 @@ pub fn generate_with_bytes(
             proposals as f64 / n,
             len as f64 / n
         );
+        if mode == 2 {
+            println!("      costuras escritas: {} de {} ocasiones tras una meta", seams_used, seams_tried);
+        }
     }
-    println!("  * palabras propuestas por el arco por respuesta");
+    println!("  * propuestas del arco (palabras o costuras) por respuesta");
     println!("\n  Ejemplos (primera pregunta reservada de cada dataset):");
     for e in &examples {
         println!("{}", e);
